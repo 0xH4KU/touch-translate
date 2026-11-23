@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Touch YouTube Translate
 // @namespace    https://github.com/0xh4ku/touch-translate
-// @version      0.1.6
+// @version      0.1.7
 // @description  Private bilingual YouTube captions with smart segmentation and your own translation API.
 // @author       HAKU
 // @match        https://www.youtube.com/*
@@ -40,14 +40,15 @@
   const SUBTITLE_MAX_CHARS = 180;
   const SUBTITLE_MAX_MS = 8000;
   const SUBTITLE_PAUSE_MS = 1000;
-  const SUBTITLE_HARD_MAX_CHARS = 240;
-  const SUBTITLE_HARD_MAX_MS = 10000;
-  const SUBTITLE_HARD_PAUSE_MS = 1400;
+  const SUBTITLE_HARD_MAX_CHARS = 280;
+  const SUBTITLE_HARD_MAX_MS = 12000;
+  const SUBTITLE_HARD_PAUSE_MS = 2000;
   const SUBTITLE_CLAUSE_MS = 3000;
   const SUBTITLE_CLAUSE_CHARS = 60;
   const SUBTITLE_CLAUSE_PAUSE_MS = 400;
   const SUBTITLE_BATCH_MS = 30000;
   const SUBTITLE_BATCH_CHARS = 6000;
+  const SUBTITLE_BATCH_FRAGMENTS = 90;
   const SUBTITLE_FIRST_BATCH_MS = 12000;
   const SUBTITLE_FIRST_BATCH_CHARS = 2000;
   const SUBTITLE_LOOKAHEAD_MS = 60000;
@@ -1642,7 +1643,18 @@
         const content = normalizeCaptionText(piece.text, automatic);
         if (!content) return;
         const start = event.tStartMs + piece.offset;
-        const end = event.tStartMs + (pieces[index + 1]?.offset ?? durationMs);
+        let end;
+        if (automatic && index === pieces.length - 1) {
+          // ASR dDurationMs reflects display lifetime and would otherwise swallow inter-event pauses.
+          const remaining = durationMs - piece.offset;
+          const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(content);
+          const cap = pieces.length > 1
+            ? Math.min(1200, Math.max(450, Math.round((piece.offset / index) * 2), content.length * (cjk ? 180 : 80)))
+            : (!/\s/.test(content) ? Math.max(1500, content.length * (cjk ? 220 : 90)) : remaining);
+          end = start + Math.min(remaining, cap);
+        } else {
+          end = event.tStartMs + (pieces[index + 1]?.offset ?? durationMs);
+        }
         if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
         const key = `${start}\u0000${content}`;
         if (seen.has(key)) {
@@ -1683,11 +1695,32 @@
       const duration = last ? fragment.end - fragments[last.from].start : 0;
       const pause = previous ? fragment.start - previous.end : 0;
       const chars = last ? joinCaptionText(fragments.slice(last.from, index + 1)).length : 0;
-      const clauseBreak = (pause >= SUBTITLE_CLAUSE_PAUSE_MS && (duration >= SUBTITLE_CLAUSE_MS || chars >= SUBTITLE_CLAUSE_CHARS)) ||
+      const terminal = previous ? /[.!?。！？…]["'’”)]?$/u.test(previous.text) : false;
+      const clauseBreak = (pause >= SUBTITLE_CLAUSE_PAUSE_MS && (duration >= SUBTITLE_CLAUSE_MS || chars >= SUBTITLE_CLAUSE_CHARS || pause >= 600)) ||
         (/[,;，；、：:]["'’”)]?$/u.test(previous?.text || "") && (duration >= 2500 || chars >= 45));
       if (automatic && last && duration <= SUBTITLE_MAX_MS && pause <= SUBTITLE_PAUSE_MS &&
-        !clauseBreak && !/[.!?。！？…]["'’”)]?$/u.test(previous.text) && chars <= SUBTITLE_MAX_CHARS) {
+        !clauseBreak && !terminal && chars <= SUBTITLE_MAX_CHARS) {
         last.to = index;
+        continue;
+      }
+      let split = 0;
+      if (automatic && last && pause <= SUBTITLE_PAUSE_MS && !clauseBreak && !terminal) {
+        let bestPause = 120;
+        let punctSplit = 0;
+        for (let k = Math.max(last.from + 1, Math.ceil((last.from + index) / 2)); k < index; k++) {
+          const gap = fragments[k].start - fragments[k - 1].end;
+          if (gap >= bestPause) {
+            bestPause = gap;
+            split = k;
+          }
+          if (/[,;，；、：:]["'’”)]?$/u.test(fragments[k - 1].text)) punctSplit = k;
+        }
+        if (!split) split = punctSplit;
+      }
+      if (split > last?.from && fragment.end - fragments[split].start <= SUBTITLE_MAX_MS &&
+        joinCaptionText(fragments.slice(split, index + 1)).length <= SUBTITLE_MAX_CHARS) {
+        last.to = split - 1;
+        groups.push({ from: split, to: index });
       } else groups.push({ from: index, to: index });
     }
     return groups;
@@ -1713,7 +1746,7 @@
       const maxMs = first ? SUBTITLE_FIRST_BATCH_MS : SUBTITLE_BATCH_MS;
       const maxChars = first ? SUBTITLE_FIRST_BATCH_CHARS : SUBTITLE_BATCH_CHARS;
       if (!chunk || entries.at(-1).end - chunk.start > maxMs ||
-        chunk.chars + chars > maxChars || chunk.fragments.length + entries.length > 180) {
+        chunk.chars + chars > maxChars || chunk.fragments.length + entries.length > SUBTITLE_BATCH_FRAGMENTS) {
         chunk = { start: entries[0].start, end: entries.at(-1).end, chars: 0, fragments: [], automatic, done: false, failed: false, rawFrom: group.from };
         chunks.push(chunk);
       }
@@ -1816,7 +1849,7 @@
         index ? fragment.start - chunk.fragments[index - 1].end : 0]),
       context: chunk.context,
       ...(chunk.followingContext ? { followingContext: chunk.followingContext } : {}),
-    }), settings, `youtube-v1-${chunk.automatic}-${smart}`);
+    }), settings, `youtube-v2-${chunk.automatic}-${smart}`);
   }
 
   function requestSubtitleTranslation(chunk, settings, smart) {
@@ -1828,18 +1861,22 @@
         "The source comes from auto-generated speech recognition (ASR) and may lack punctuation or contain minor homophone or transcription errors; infer the intended spoken meaning from context.",
       ] : []),
       smart && chunk.automatic
-        ? `Group consecutive fragments into natural sentences or clauses before translating. Each group must span at most ${SUBTITLE_MAX_MS} milliseconds and ${SUBTITLE_MAX_CHARS} source characters; an individually longer fragment must remain alone. Never group across a gap over ${SUBTITLE_PAUSE_MS} milliseconds.`
+        ? `Group consecutive fragments into natural sentences or clauses before translating. Each group must span at most ${SUBTITLE_MAX_MS} milliseconds and ${SUBTITLE_MAX_CHARS} source characters; an individually longer fragment must remain alone. Never group across a gap over ${SUBTITLE_PAUSE_MS} milliseconds. Use gapBeforeMs (only shown for pauses) as a boundary cue. Because from/to are inclusive, keep a sentence's final word in that group's to ID rather than pushing it to the start of the next group.`
         : "Keep exactly the supplied fixedGroups boundaries; translate each complete group using the neighboring groups as context.",
       "Use every input ID exactly once, in order, without omissions or overlaps. Return only groups with inclusive integer from/to IDs and a nonempty translation. Do not return timestamps or rewrite the original captions.",
       "context and followingContext are read-only surrounding context; never translate them as additional groups.",
     ].join(" ");
-    const userContent = JSON.stringify({
-      context: chunk.context,
-      ...(chunk.followingContext ? { followingContext: chunk.followingContext } : {}),
-      fragments: chunk.fragments.map((fragment, id) => ({ id, text: fragment.text,
-        durationMs: fragment.end - fragment.start, gapBeforeMs: id ? fragment.start - chunk.fragments[id - 1].end : 0 })),
-      ...(!smart || !chunk.automatic ? { fixedGroups: fixed } : {}),
+    const fragmentLines = chunk.fragments.map((fragment, id) => {
+      const gap = id ? fragment.start - chunk.fragments[id - 1].end : 0;
+      return `  ${JSON.stringify({ id, text: fragment.text, durationMs: fragment.end - fragment.start, ...(gap >= 150 ? { gapBeforeMs: gap } : {}) })}`;
     });
+    const payloadEntries = [
+      `"context":${JSON.stringify(chunk.context)}`,
+      ...(chunk.followingContext ? [`"followingContext":${JSON.stringify(chunk.followingContext)}`] : []),
+      `"fragments":[\n${fragmentLines.join(",\n")}\n]`,
+      ...(!smart || !chunk.automatic ? [`"fixedGroups":${JSON.stringify(fixed)}`] : []),
+    ];
+    const userContent = `{\n${payloadEntries.join(",\n")}\n}`;
     return sendProviderRequest(settings, {
       schemaName: "youtube_subtitles", systemPrompt, userContent,
       allowGenericSchemaFallback: true,
@@ -2386,17 +2423,20 @@
       }
       if (!groups) {
         if (session.video.currentTime * 1000 >= chunk.start - 3000) setSubtitleStatus("Translating nearby captions…");
+        let usedSmart = session.preferences.smart;
         session.request = requestSubtitleTranslation(chunk, session.settings, session.preferences.smart);
         try { groups = await session.request.promise; }
         catch (error) {
           if (!current()) return;
           if (error.code !== "SUBTITLE_SEGMENTATION_ERROR" || !session.preferences.smart || !chunk.automatic) throw error;
           setSubtitleStatus("Smart segmentation was invalid; using basic boundaries.");
+          usedSmart = false;
           session.request = requestSubtitleTranslation(chunk, session.settings, false);
           groups = await session.request.promise;
         }
         if (!current()) return;
-        saveCache({ [key]: { at: Date.now(), groups: groups.map(({ from, to, translation }) => ({ from, to, translation })) } });
+        const saveKey = usedSmart === session.preferences.smart ? key : subtitleCacheKey(chunk, session.settings, false);
+        saveCache({ [saveKey]: { at: Date.now(), groups: groups.map(({ from, to, translation }) => ({ from, to, translation })) } });
       }
       if (!current()) return;
       chunk.groups = groups;

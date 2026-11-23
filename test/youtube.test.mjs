@@ -35,6 +35,16 @@ assert.equal(api.joinCaptionText(raw.slice(0, 4)), "When we arrived we sat down.
 assert.equal(api.joinCaptionText([{ text: "你好" }, { text: "世界" }]), "你好世界");
 assert.throws(() => api.parseYoutubeCaptions("<html>error</html>"));
 
+// ASR display duration caps preserve inter-event pauses without breaking continuous speech.
+const pausedAsr = api.parseYoutubeCaptions(json3([
+  { tStartMs: 0, dDurationMs: 5000, segs: [{ utf8: "hello", tOffsetMs: 0 }, { utf8: " world", tOffsetMs: 400 }, { utf8: " today", tOffsetMs: 800 }] },
+  { tStartMs: 3200, dDurationMs: 2000, segs: [{ utf8: "next", tOffsetMs: 0 }, { utf8: " one", tOffsetMs: 300 }] },
+  { tStartMs: 4000, dDurationMs: 1500, segs: [{ utf8: "more", tOffsetMs: 0 }] },
+]));
+assert.ok(pausedAsr[2].end <= 1600);
+assert.ok(pausedAsr[3].start - pausedAsr[2].end >= 1000);
+assert.equal(pausedAsr[5].start - pausedAsr[4].end, 0);
+
 // 2. Subtitle grouping, segmentation validation, and native bilingual merging.
 const chunk = api.makeSubtitleChunks(raw.slice(0, 4), true)[0];
 const groups = [{ from: 0, to: 3, translation: "我們到達後便坐下。" }];
@@ -67,11 +77,57 @@ assert.deepEqual(plain(merged[0].groups), [
   { from: 3, to: 3, start: 3000, end: 4800, text: "we sat down.", translation: "便坐了下來。" },
 ]);
 
+// Long unpunctuated ASR sentence ending with a pause keeps its final word; bilingual merge avoids overlap bleed.
+const longSentenceAsr = api.parseYoutubeCaptions(json3([
+  {
+    tStartMs: 0, dDurationMs: 9000,
+    segs: Array.from({ length: 10 }, (_, idx) => ({ utf8: idx ? ` w${idx}` : "w0", tOffsetMs: idx * 650 })),
+  },
+  { tStartMs: 9700, dDurationMs: 2000, segs: [{ utf8: "next", tOffsetMs: 0 }, { utf8: " part", tOffsetMs: 400 }] },
+]));
+assert.deepEqual(plain(api.ruleSubtitleGroups(longSentenceAsr, true)), [{ from: 0, to: 9 }, { from: 10, to: 11 }]);
+
+const bilingualAsr = api.parseYoutubeCaptions(json3([
+  { tStartMs: 1000, dDurationMs: 5000, segs: [{ utf8: "First", tOffsetMs: 0 }, { utf8: " part", tOffsetMs: 400 }, { utf8: " last", tOffsetMs: 800 }] },
+  { tStartMs: 4000, dDurationMs: 2000, segs: [{ utf8: "Second", tOffsetMs: 0 }] },
+]));
+const mergedAsr = api.mergeBilingualCaptions(bilingualAsr, [
+  { start: 1000, end: 2500, text: "第一句" },
+  { start: 2500, end: 6000, text: "第二句" },
+], true);
+assert.equal(mergedAsr[0].groups[0].text, "First part last");
+
+// Forced duration splits backtrack to a micro-pause instead of leaving a trailing orphan word.
+const microPauseFrags = Array.from({ length: 12 }, (_, idx) => {
+  const start = idx * 700 + (idx >= 8 ? 200 : 0);
+  return { start, end: start + 650, text: `w${idx}` };
+});
+assert.deepEqual(plain(api.ruleSubtitleGroups(microPauseFrags, true)), [{ from: 0, to: 7 }, { from: 8, to: 11 }]);
+
+// Dense ASR fragments split at 90 per batch, and smart prompts omit trivial gaps while keeping pauses.
+const denseFrags = Array.from({ length: 95 }, (_, idx) => ({ start: idx * 120, end: idx * 120 + 100, text: `w${idx}` }));
+const denseChunks = api.makeSubtitleChunks(denseFrags, true);
+assert.equal(denseChunks.length, 2);
+assert.ok(denseChunks.every((entry) => entry.fragments.length <= 90));
+
+const promptHandle = api.requestSubtitleTranslation(api.makeSubtitleChunks([
+  { start: 0, end: 300, text: "a" },
+  { start: 350, end: 700, text: "b" },
+  { start: 1000, end: 1400, text: "c" },
+], true)[0], settings, true);
+const promptReq = JSON.parse(transport.options.data);
+const promptPayload = JSON.parse(promptReq.messages[1].content);
+assert.ok(promptReq.messages[0].content.includes("gapBeforeMs"));
+assert.equal(promptPayload.fragments[1].gapBeforeMs, undefined);
+assert.equal(promptPayload.fragments[2].gapBeforeMs, 300);
+promptHandle.abort();
+await assert.rejects(promptHandle.promise, { name: "AbortError" });
+
 // 3. Translation queue: smart fallback to fixedGroups, caching, seek cancellation, and backoff retry.
-const makeSession = (chunks) => ({
+const makeSession = (chunks, smart = true) => ({
   video: { currentTime: 1.5, playbackRate: 1 },
   player: { classList: { contains: () => false } },
-  chunks, settings, preferences: { smart: true }, generation: 0, running: false,
+  chunks, settings, preferences: { smart }, generation: 0, running: false,
   controller: new AbortController(),
 });
 
@@ -86,7 +142,23 @@ reply(transport.options, groups);
 await pumping;
 assert.equal(session.chunks[0].done, true);
 
-// Replaying cached chunk uses local storage without calling API.
+// Fallback writes under smart=false cache without poisoning smart=true cache.
+const reqAfterFallback = transport.history.length;
+const fixedCachedSession = makeSession(api.makeSubtitleChunks(raw.slice(0, 4), true), false);
+api.setSession(fixedCachedSession);
+await api.pumpSubtitleQueue(fixedCachedSession);
+assert.equal(transport.history.length, reqAfterFallback);
+
+const smartRetrySession = makeSession(api.makeSubtitleChunks(raw.slice(0, 4), true), true);
+api.setSession(smartRetrySession);
+const smartRetryPumping = api.pumpSubtitleQueue(smartRetrySession);
+assert.equal(transport.history.length, reqAfterFallback + 1);
+assert.ok(!JSON.parse(transport.options.data).messages[1].content.includes("fixedGroups"));
+reply(transport.options, groups);
+await smartRetryPumping;
+assert.equal(smartRetrySession.chunks[0].done, true);
+
+// Replaying cached smart chunk uses local storage without calling API.
 const reqBeforeCache = transport.history.length;
 const cachedSession = makeSession(api.makeSubtitleChunks(raw.slice(0, 4), true));
 api.setSession(cachedSession);

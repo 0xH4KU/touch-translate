@@ -117,17 +117,20 @@
       }
       if (!groups) {
         if (session.video.currentTime * 1000 >= chunk.start - 3000) setSubtitleStatus("Translating nearby captions…");
+        let usedSmart = session.preferences.smart;
         session.request = requestSubtitleTranslation(chunk, session.settings, session.preferences.smart);
         try { groups = await session.request.promise; }
         catch (error) {
           if (!current()) return;
           if (error.code !== "SUBTITLE_SEGMENTATION_ERROR" || !session.preferences.smart || !chunk.automatic) throw error;
           setSubtitleStatus("Smart segmentation was invalid; using basic boundaries.");
+          usedSmart = false;
           session.request = requestSubtitleTranslation(chunk, session.settings, false);
           groups = await session.request.promise;
         }
         if (!current()) return;
-        saveCache({ [key]: { at: Date.now(), groups: groups.map(({ from, to, translation }) => ({ from, to, translation })) } });
+        const saveKey = usedSmart === session.preferences.smart ? key : subtitleCacheKey(chunk, session.settings, false);
+        saveCache({ [saveKey]: { at: Date.now(), groups: groups.map(({ from, to, translation }) => ({ from, to, translation })) } });
       }
       if (!current()) return;
       chunk.groups = groups;
