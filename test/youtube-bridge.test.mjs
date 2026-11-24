@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { createHarness } from "./fixtures.mjs";
 
-function bridgeHarness({ blockedScripts = false, frozenHooks = false, noUnsafeWindow = false } = {}) {
+function bridgeHarness({ blockedScripts = false, frozenHooks = false, noUnsafeWindow = false, host = "www.youtube.com", path = "/watch?v=abcdefghijk", extraPlayers = [] } = {}) {
   const { youtubeApi: api, context, transport } = createHarness();
   const events = new EventTarget();
   const document = new EventTarget();
@@ -12,12 +12,20 @@ function bridgeHarness({ blockedScripts = false, frozenHooks = false, noUnsafeWi
     setAttribute: (name, value) => attributes.set(name, value),
   };
   const videoId = "abcdefghijk";
-  const captionUrl = `https://www.youtube.com/api/timedtext?v=${videoId}&lang=en`;
-  const player = { getPlayerResponse: () => ({ videoDetails: { videoId }, captions: {
-    playerCaptionsTracklistRenderer: { captionTracks: [{ baseUrl: captionUrl, languageCode: "en", vssId: ".en" }] },
-  } }) };
-  document.querySelector = (selector) => selector === "#movie_player" ? player : null;
-  const location = { origin: "https://www.youtube.com", href: `https://www.youtube.com/watch?v=${videoId}` };
+  const captionUrl = `https://${host}/api/timedtext?v=${videoId}&lang=en`;
+  const player = {
+    getPlayerResponse: () => ({
+      videoDetails: { videoId: extraPlayers.length ? "other000000" : videoId, title: "Fixture Video" },
+      captions: {
+        playerCaptionsTracklistRenderer: { captionTracks: [{ baseUrl: captionUrl, languageCode: "en", vssId: ".en" }] },
+      },
+    }),
+  };
+  document.querySelector = (selector) => (selector === "#movie_player" ? player : null);
+  if (extraPlayers.length) {
+    document.querySelectorAll = (selector) => (selector === ".html5-video-player" ? extraPlayers : []);
+  }
+  const location = { origin: `https://${host}`, href: `https://${host}${path}` };
   const loads = [];
   const root = {
     document, location,
@@ -55,12 +63,34 @@ function bridgeHarness({ blockedScripts = false, frozenHooks = false, noUnsafeWi
   return { api, context, transport, loads, captionUrl, videoId };
 }
 
-for (const options of [{}, { blockedScripts: true }, { blockedScripts: true, frozenHooks: true }]) {
+for (const options of [
+  {},
+  { blockedScripts: true },
+  { blockedScripts: true, frozenHooks: true },
+  { host: "m.youtube.com", path: "/watch?v=abcdefghijk" },
+  { host: "www.youtube.com", path: "/shorts/abcdefghijk" },
+]) {
   const { api, transport, captionUrl, videoId } = bridgeHarness(options);
-  const snapshot = await api.captionBridgeRequest("snapshot");
+  const snapshot = await api.captionBridgeRequest("snapshot", { videoId });
   assert.equal(snapshot.videoId, videoId);
+  assert.equal(snapshot.title, "Fixture Video");
   assert.equal(await api.captionBridgeRequest("load", { url: captionUrl }), '{"events":[]}');
   assert.equal(transport.history.length, 0);
+}
+
+// Multiple players: ignore inline preview player with wrong videoId, match the real player.
+{
+  const previewPlayer = { getPlayerResponse: () => ({ videoDetails: { videoId: "preview0000" }, captions: {} }) };
+  const targetPlayer = {
+    getPlayerResponse: () => ({
+      videoDetails: { videoId: "abcdefghijk", title: "Target Short" },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [{ baseUrl: "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en", languageCode: "en", vssId: ".en" }] } },
+    }),
+  };
+  const { api } = bridgeHarness({ extraPlayers: [previewPlayer, targetPlayer] });
+  const snap = await api.captionBridgeRequest("snapshot", { videoId: "abcdefghijk" });
+  assert.equal(snap.videoId, "abcdefghijk");
+  assert.equal(snap.title, "Target Short");
 }
 
 const { api, loads } = bridgeHarness({ blockedScripts: true });

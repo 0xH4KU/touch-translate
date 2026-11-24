@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Touch Translate
 // @namespace    https://github.com/0xh4ku/touch-translate
-// @version      0.6.5
+// @version      0.7.0
 // @description  Swipe right to translate a text block; tap with four fingers to translate the page.
 // @author       HAKU
 // @match        *://*/*
@@ -56,11 +56,21 @@
   ].join(", ");
   const TRANSLATION_CLASS = "touch-translate__translation";
   const INDICATOR_CLASS = "touch-translate__indicator";
+  const PILL_CLASS = "touch-translate__pill";
   const ERROR_DIALOG_CLASS = "touch-translate__error-dialog";
   const SETTINGS_DIALOG_CLASS = "touch-translate__settings-dialog";
   const TOAST_CLASS = "touch-translate__toast";
+  const SWAPPED_ATTR = "data-touch-translate-swapped";
+  const WALKED_ATTR = "data-touch-translate-walked";
+  const PREFERENCES_KEY = "text-preferences-v1";
+  const SUMMARY_CACHE_KEY = "summary-v1";
+  const SUMMARY_CACHE_LIMIT = 40;
+  const SUMMARY_CONTENT_LIMIT = 4800;
+  const NO_TRANSLATE_SENTINEL = "{{NO_TRANSLATION_NEEDED}}";
   const indicators = new WeakMap();
   const removingTranslations = new WeakSet();
+  const swappedStates = new WeakMap();
+  const virtualSplits = new WeakMap();
   const CACHE_KEY = "cache-v1";
   const CACHE_LIMIT = 500;
   const BATCH_MAX_ITEMS = 12;
@@ -69,6 +79,7 @@
   const FIRST_BATCH_MAX_CHARS = 1600;
   const SWIPE_BATCH_MS = 80;
   const PAGE_REFRESH_MS = 160;
+  const WALK_BUDGET_MS = 12;
   const COMMIT_HOLD_MS = 140;
   const FOUR_FINGER_MAX_MOVE = 24;
   const FOUR_FINGER_MAX_MS = 700;
@@ -80,6 +91,9 @@
     "form",
     "[role='navigation']",
     "[role='menu']",
+    "[role='menubar']",
+    "[role='tablist']",
+    "[role='toolbar']",
     "[role='banner']",
     "[role='contentinfo']",
     "[aria-hidden='true']",
@@ -101,6 +115,7 @@
     "picture",
     "img",
     "svg",
+    "math",
     "input",
     "textarea",
     "select",
@@ -112,8 +127,63 @@
     "[class*='screen-reader']",
     "[class*='visually-hidden']",
   ].join(", ");
+  const DONT_WALK_TAGS = new Set([
+    "HEAD", "TITLE", "HR", "INPUT", "TEXTAREA", "SELECT", "OPTION",
+    "IMG", "VIDEO", "AUDIO", "PICTURE", "CANVAS", "SOURCE", "TRACK",
+    "META", "SCRIPT", "NOSCRIPT", "STYLE", "LINK", "TEMPLATE",
+    "IFRAME", "OBJECT", "EMBED", "RT", "RP", "PRE", "SVG", "MATH",
+  ]);
+  const ATOMIC_INLINE_TAGS = new Set([
+    "CODE", "KBD", "SAMP", "VAR", "TIME", "SUB", "SUP", "ABBR",
+  ]);
+  const MATH_ATOM_SELECTOR = [
+    "math",
+    "span.katex",
+    ".katex",
+    "mjx-container",
+    ".MathJax",
+    ".MathJax_SVG",
+    ".MathJax_CHTML",
+    "math-renderer",
+    "[aria-labelledby^='MathJax-SVG']",
+    ".mwe-math-element",
+  ].join(", ");
+  const FORCE_BLOCK_TAGS = new Set([
+    "BODY", "H1", "H2", "H3", "H4", "H5", "H6", "P", "LI", "DT", "DD",
+    "BLOCKQUOTE", "FIGCAPTION", "FIGURE", "SUMMARY", "CAPTION", "TD", "TH",
+    "TR", "UL", "OL", "DL", "ARTICLE", "SECTION", "MAIN", "ASIDE",
+    "HEADER", "FOOTER", "NAV", "FORM", "FIELDSET", "ADDRESS", "DETAILS",
+  ]);
+  const ICON_FONT_NAMES = [
+    "material icons",
+    "material symbols",
+    "google symbols",
+    "font awesome",
+    "fontawesome",
+    "codicon",
+    "octicons",
+  ];
 
   const EXPECTED_FORMAT = '{"translations":["..."]}';
+
+  function loadTextPreferences() {
+    const saved = typeof GM_getValue === "function" ? GM_getValue(PREFERENCES_KEY, {}) : {};
+    return {
+      mode: saved?.mode === "translationOnly" ? "translationOnly" : "bilingual",
+      smartContext: saved?.smartContext === true,
+    };
+  }
+
+  function saveTextPreferences(patch = {}) {
+    const next = {
+      ...loadTextPreferences(),
+      ...patch,
+    };
+    next.mode = next.mode === "translationOnly" ? "translationOnly" : "bilingual";
+    next.smartContext = next.smartContext === true;
+    if (typeof GM_setValue === "function") GM_setValue(PREFERENCES_KEY, next);
+    return next;
+  }
 
   // Source: src/shared/utils.js
 
@@ -445,6 +515,11 @@
       inputs.apiKey.placeholder = "Leave blank to keep current key";
     }
 
+    const extraNodes =
+      typeof extraSettingsFields === "function"
+        ? extraSettingsFields(field, inputs, current) || []
+        : [];
+
     const error = document.createElement("p");
     error.dataset.error = "";
     error.setAttribute("role", "alert");
@@ -466,6 +541,7 @@
       targetLanguage,
       thinkingLevel,
       apiKey,
+      ...extraNodes,
       error,
       actions,
     );
@@ -505,6 +581,9 @@
             ),
           );
           GM_setValue(SETTINGS_KEY, result);
+          if (typeof saveExtraSettings === "function") {
+            saveExtraSettings(data, inputs);
+          }
           closeDialog();
           toast("API settings saved");
         } catch (settingsError) {
@@ -1455,12 +1534,98 @@
 
   // Source: src/text/translation.js
 
+  const summaryMemoryCache = new Map();
+  const pendingSummaries = new Map();
+
   function shouldSplitBatch(error) {
     return error?.code === "TRANSLATION_RESPONSE_ERROR";
   }
 
-  function hashCacheKey(text, settings) {
+  function contextHashFor(context) {
+    if (!context?.smartContext) return "";
+    const parts = [context.title || "", context.summary || context.description || ""].filter(Boolean);
+    return parts.length ? hashString64(parts.join("\u0000")) : "";
+  }
+
+  function hashCacheKey(text, settings, contextKey = "") {
+    if (contextKey) {
+      return translationCacheKey(`${contextKey}\u0000${text}`, settings, "prompt-v7");
+    }
     return translationCacheKey(text, settings, "prompt-v6");
+  }
+
+  function splitOversizedText(text, maxChars = BATCH_MAX_CHARS) {
+    const raw = String(text || "");
+    if (!raw || raw.length <= maxChars) return raw ? [raw] : [];
+    const chunks = [];
+    const pushPiece = (piece) => {
+      const value = piece.trim();
+      if (!value) return;
+      if (value.length <= maxChars) {
+        const last = chunks[chunks.length - 1];
+        if (last && last.length + value.length + 2 <= maxChars) {
+          chunks[chunks.length - 1] = `${last}\n${value}`;
+        } else {
+          chunks.push(value);
+        }
+        return;
+      }
+      const sentences = value.split(/(?<=[.!?。！？；;])\s+|(?<=[。！？；])/u).filter(Boolean);
+      if (sentences.length > 1) {
+        let cur = "";
+        for (const s of sentences) {
+          if (cur && cur.length + s.length + 1 <= maxChars) {
+            cur += (/\s$/.test(cur) || /^[,.!?。！？]/.test(s) ? "" : " ") + s;
+          } else {
+            if (cur) pushPiece(cur);
+            cur = s.length <= maxChars ? s : "";
+            if (s.length > maxChars) {
+              for (const part of splitByWordsOrLength(s, maxChars)) chunks.push(part);
+            }
+          }
+        }
+        if (cur) chunks.push(cur);
+        return;
+      }
+      for (const part of splitByWordsOrLength(value, maxChars)) chunks.push(part);
+    };
+    for (const para of raw.split(/\n{2,}/)) {
+      if (para.length <= maxChars) {
+        const last = chunks[chunks.length - 1];
+        if (last && last.length + para.length + 2 <= maxChars) {
+          chunks[chunks.length - 1] = `${last}\n\n${para}`;
+        } else {
+          chunks.push(para);
+        }
+      } else {
+        for (const line of para.split(/\n/)) pushPiece(line);
+      }
+    }
+    return chunks.filter(Boolean);
+  }
+
+  function splitByWordsOrLength(text, maxChars) {
+    const out = [];
+    const words = text.split(/(\s+)/);
+    let cur = "";
+    for (const token of words) {
+      if (cur.length + token.length <= maxChars) {
+        cur += token;
+      } else {
+        if (cur.trim()) out.push(cur.trim());
+        if (token.length > maxChars) {
+          for (let i = 0; i < token.length; i += maxChars) {
+            const slice = token.slice(i, i + maxChars).trim();
+            if (slice) out.push(slice);
+          }
+          cur = "";
+        } else {
+          cur = token.trimStart();
+        }
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
   }
 
   function makeBatches(records, prioritizeFirst = false) {
@@ -1666,20 +1831,229 @@
     );
   }
 
-  function requestTranslations(texts, settings) {
+  function extractWebPageContext() {
+    const title = normalizeText(document.title || "");
+    const description = normalizeText(
+      document
+        .querySelector?.('meta[name="description"], meta[property="og:description"]')
+        ?.getAttribute?.("content") || "",
+    );
+    const candidates = [
+      ...(document.querySelectorAll?.("article, main, [role='main']") || []),
+    ].filter((el) => typeof isVisible === "function" ? isVisible(el) : true);
+    const root = candidates[0] || document.body || document.documentElement;
+    if (!root) return { title, description, content: "" };
+
+    const chunks = [];
+    let total = 0;
+    const collect = (node) => {
+      if (total >= SUMMARY_CONTENT_LIMIT || !node) return;
+      if (node.nodeType === 3) {
+        const val = normalizeText(node.nodeValue);
+        if (val) {
+          const remaining = SUMMARY_CONTENT_LIMIT - total;
+          const slice = val.slice(0, remaining);
+          chunks.push(slice);
+          total += slice.length + 1;
+        }
+        return;
+      }
+      if (node.nodeType !== 1 && !node.tagName) return;
+      if (
+        node.matches?.(NON_TEXT_SELECTOR) ||
+        node.matches?.(PAGE_CHROME_SELECTOR) ||
+        node.hasAttribute?.(SWAPPED_ATTR)
+      ) {
+        if (node.hasAttribute?.(SWAPPED_ATTR)) {
+          const state = swappedStates.get(node);
+          if (state?.sourceText) {
+            const remaining = SUMMARY_CONTENT_LIMIT - total;
+            const slice = state.sourceText.slice(0, remaining);
+            chunks.push(slice);
+            total += slice.length + 1;
+          }
+        }
+        return;
+      }
+      if (typeof getComputedStyle === "function") {
+        const style = getComputedStyle(node);
+        if (
+          style?.display === "none" ||
+          style?.visibility === "hidden" ||
+          style?.visibility === "collapse"
+        ) {
+          return;
+        }
+      }
+      for (const child of node.childNodes || node.children || []) {
+        collect(child);
+        if (total >= SUMMARY_CONTENT_LIMIT) break;
+      }
+    };
+    collect(root);
+    return {
+      title,
+      description,
+      content: chunks.join(" ").slice(0, SUMMARY_CONTENT_LIMIT).trim(),
+    };
+  }
+
+  function loadSummaryCache() {
+    if (typeof GM_getValue !== "function") return {};
+    const saved = GM_getValue(SUMMARY_CACHE_KEY, {});
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  }
+
+  function saveSummaryCache(key, summary) {
+    if (typeof GM_setValue !== "function" || !summary) return;
+    const cache = loadSummaryCache();
+    cache[key] = { summary, at: Date.now() };
+    const keys = Object.keys(cache);
+    if (keys.length > SUMMARY_CACHE_LIMIT) {
+      keys
+        .sort((a, b) => (cache[a]?.at || 0) - (cache[b]?.at || 0))
+        .slice(0, keys.length - SUMMARY_CACHE_LIMIT)
+        .forEach((oldKey) => delete cache[oldKey]);
+    }
+    GM_setValue(SUMMARY_CACHE_KEY, cache);
+  }
+
+  function requestWebPageSummary(title, content, settings) {
+    const systemPrompt =
+      "Summarize the following webpage content in 2-3 concise sentences. Focus on the main topic, domain, key entities, and tone so a translator can keep terminology consistent. Return JSON {\"summary\":\"...\"}.";
+    const userContent = `Title: ${title || "(untitled)"}\n\nContent:\n${content}`;
+    return sendProviderRequest(settings, {
+      expectedFormat: '{"summary":"..."}',
+      schemaName: "webpage_summary",
+      allowGenericSchemaFallback: true,
+      systemPrompt,
+      userContent,
+      geminiParts: [{ text: userContent }],
+      parseResponse: (raw) => {
+        const cleaned = String(raw || "")
+          .trim()
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/, "");
+        if (!cleaned) return "";
+        try {
+          const parsed = JSON.parse(cleaned);
+          return normalizeText(parsed?.summary || "");
+        } catch {
+          return normalizeText(cleaned);
+        }
+      },
+      schema: {
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+        additionalProperties: false,
+      },
+    });
+  }
+
+  async function getOrCreateWebPageSummary(settings, signal) {
+    const context = extractWebPageContext();
+    if (!context.content || context.content.length < 80) {
+      return { ...context, summary: context.description || "", smartContext: true };
+    }
+    const cacheKey = translationCacheKey(
+      `${context.title}\u0000${context.content}`,
+      settings,
+      "web-summary-v1",
+    );
+    if (summaryMemoryCache.has(cacheKey)) {
+      return { ...context, summary: summaryMemoryCache.get(cacheKey), smartContext: true };
+    }
+    const stored = loadSummaryCache()[cacheKey];
+    if (typeof stored?.summary === "string" && stored.summary) {
+      summaryMemoryCache.set(cacheKey, stored.summary);
+      return { ...context, summary: stored.summary, smartContext: true };
+    }
+
+    let pending = pendingSummaries.get(cacheKey);
+    if (!pending) {
+      const req = requestWebPageSummary(context.title, context.content, settings);
+      pending = req.promise
+        .then((summary) => {
+          if (summary) {
+            summaryMemoryCache.set(cacheKey, summary);
+            saveSummaryCache(cacheKey, summary);
+          }
+          return summary || context.description || "";
+        })
+        .catch((error) => {
+          if (error?.name === "AbortError") throw error;
+          return context.description || "";
+        })
+        .finally(() => {
+          pendingSummaries.delete(cacheKey);
+        });
+      pendingSummaries.set(cacheKey, pending);
+      if (signal) {
+        signal.addEventListener("abort", () => req.abort(), { once: true });
+      }
+    }
+    const summary = await pending;
+    return { ...context, summary, smartContext: true };
+  }
+
+  function isNoTranslationResult(translation, source, autoPage) {
+    const trimmed = String(translation || "").trim();
+    if (!trimmed) return false;
+    if (trimmed === NO_TRANSLATE_SENTINEL) return true;
+    if (!autoPage) return false;
+    return typeof comparableText === "function"
+      ? comparableText(trimmed) === comparableText(source)
+      : trimmed === source;
+  }
+
+  function requestTranslations(texts, settings, context = null) {
     const hasInlineTags = texts.some((text) => /<\d+>/.test(text));
-    const systemPrompt = [
+    const hasAtoms = texts.some((text) => /⟪\d+⟫/.test(text));
+    const hasSmartContext = Boolean(
+      context?.smartContext &&
+        (context.title || context.summary || context.description),
+    );
+    const systemPromptParts = [
       translationRulesFor(settings.targetLanguage),
       `Translate every input string completely into ${settings.targetLanguage}, including foreign-language parts in mixed-language blocks and converting script variants (such as Simplified Chinese to zh-TW).`,
       "Each input string is a complete text block. Read the whole block before translating; use neighboring blocks only for terminology and pronoun consistency.",
       "Preserve paragraph breaks and line breaks within each block. Keep content in its original array slot; never merge, split, or move content between slots.",
-      ...(hasInlineTags
-        ? [
-            "When an input string contains numbered tags like <0>...</0>, preserve those exact tags balanced around the corresponding translated phrases in natural target-language word order; never add tags to strings that do not contain them.",
-          ]
-        : []),
+    ];
+    if (hasInlineTags) {
+      systemPromptParts.push(
+        "When an input string contains numbered tags like <0>...</0>, preserve those exact tags balanced around the corresponding translated phrases in natural target-language word order; never add tags to strings that do not contain them.",
+      );
+    }
+    if (hasAtoms) {
+      systemPromptParts.push(
+        "When an input string contains opaque formula/code placeholders like ⟪0⟫, keep those exact placeholders verbatim in natural target-language word order without translating or altering them.",
+      );
+    }
+    if (context?.allowSentinel) {
+      systemPromptParts.push(
+        `If an input string consists solely of ${settings.targetLanguage} text or non-translatable brand names, handles, URLs, numbers, or code, output "${NO_TRANSLATE_SENTINEL}" for that slot; never skip foreign-language phrases.`,
+      );
+    }
+    if (hasSmartContext) {
+      const meta = [
+        context.title ? `Webpage title: ${context.title}` : "",
+        context.summary
+          ? `Webpage summary: ${context.summary}`
+          : context.description
+            ? `Webpage description: ${context.description}`
+            : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      systemPromptParts.push(
+        `Document context (use silently only to resolve ambiguity, terminology, pronouns, and register; never translate or mention it): ${meta}`,
+      );
+    }
+    systemPromptParts.push(
       'Return a JSON object with a "translations" array in the same order and length as the input array.',
-    ].join(" ");
+    );
+    const systemPrompt = systemPromptParts.join(" ");
     const userPrompt = [
       `Translate the following web page content into ${settings.targetLanguage}:`,
       JSON.stringify(texts),
@@ -1714,6 +2088,40 @@
       .trim();
   }
 
+  function usesIconFont(fontFamily) {
+    if (!fontFamily || typeof fontFamily !== "string") return false;
+    const primary = fontFamily
+      .split(",")[0]
+      .trim()
+      .replace(/^(["'])(.*)\1$/, "$2")
+      .toLowerCase();
+    return ICON_FONT_NAMES.some(
+      (name) => primary === name || primary.startsWith(`${name} `),
+    );
+  }
+
+  function isPlainTextDocument() {
+    return /^(?:text\/plain|text\/(?:x-)?markdown)$/i.test(
+      document.contentType || "",
+    );
+  }
+
+  function isInlineDisplay(display) {
+    const value = String(display || "").trim().toLowerCase();
+    if (!value) return false;
+    return (
+      value.startsWith("inline") ||
+      /^(?:ruby|ruby-base|ruby-text|ruby-base-container|ruby-text-container)$/.test(
+        value,
+      )
+    );
+  }
+
+  function isMathAtom(element) {
+    if (!element || (element.nodeType !== 1 && !element.tagName)) return false;
+    return element.localName === "math" || Boolean(element.matches?.(MATH_ATOM_SELECTOR));
+  }
+
   function isRenderedTextNode(node, root) {
     for (
       let element = node?.tagName ? node : node?.parentElement;
@@ -1726,15 +2134,22 @@
         !(
           element === root &&
           (element.matches?.(YOUTUBE_COMMENT_SELECTOR) ||
-            element.classList?.contains?.(TRANSLATION_CLASS))
+            element.classList?.contains?.(TRANSLATION_CLASS) ||
+            (element.tagName === "BUTTON" &&
+              !element.matches?.(
+                "[hidden], [aria-hidden='true'], [data-touch-translate-ui]",
+              )))
         )
-      ) return false;
+      ) {
+        return false;
+      }
       const style = getComputedStyle(element);
       if (
         style.display === "none" ||
         style.visibility === "hidden" ||
         style.visibility === "collapse" ||
-        style.contentVisibility === "hidden"
+        style.contentVisibility === "hidden" ||
+        usesIconFont(style.fontFamily)
       ) {
         return false;
       }
@@ -1768,13 +2183,21 @@
 
   function isBlockBox(element) {
     if (!element || typeof getComputedStyle !== "function") return false;
+    if (element.matches?.(POST_TEXT_SELECTOR)) return true;
     const style = getComputedStyle(element);
-    const display = style?.display || "";
-    if (display === "contents") return false;
-    if (display && !display.startsWith("inline")) return true;
-    return /^(?:ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TR|UL)$/i.test(
-      element.tagName || "",
-    );
+    const display = String(style?.display || "").trim().toLowerCase();
+    if (
+      style?.float === "left" &&
+      normalizeText(element.textContent).length <= 2 &&
+      element.nextSibling
+    ) {
+      return false;
+    }
+    if (display === "contents") {
+      return element.tagName === "DIV" || FORCE_BLOCK_TAGS.has(element.tagName || "");
+    }
+    if (display && !isInlineDisplay(display)) return true;
+    return FORCE_BLOCK_TAGS.has(String(element.tagName || "").toUpperCase());
   }
 
   function nearestBlockAncestor(node, root) {
@@ -1811,39 +2234,46 @@
     return { chain, stop };
   }
 
-  function extractInlineStructure(element) {
-    const nodes = contentNodes(element);
+  function extractInlineStructureFromNodes(nodes, root) {
     if (!nodes.length) {
       return {
-        container: element,
+        container: root,
         plainText: "",
         requestText: "",
         wrappers: [],
+        atoms: [],
       };
     }
     const entries = [];
     const textEntries = [];
     for (const node of nodes) {
       if (node?.tagName === "BR") {
-        entries.push({ node, isBreak: true, ...inlineAncestors(node, element) });
+        entries.push({ node, isBreak: true, ...inlineAncestors(node, root) });
         continue;
       }
-      const keepNewlines = preservesNewlines(node, element);
+      if (isMathAtom(node)) {
+        const entry = { node, isAtom: true, ...inlineAncestors(node, root) };
+        entries.push(entry);
+        textEntries.push(entry);
+        continue;
+      }
+      const keepNewlines = preservesNewlines(node, root);
       const value = keepNewlines
         ? normalizeLineBreaks(node.nodeValue)
         : normalizeText(node.nodeValue);
       if (value) {
-        const entry = { node, isBreak: false, ...inlineAncestors(node, element) };
+        const entry = { node, isBreak: false, ...inlineAncestors(node, root) };
         entries.push(entry);
         textEntries.push(entry);
       }
     }
     if (!textEntries.length) {
       return {
-        container: element,
+        container: root,
         plainText: "",
         requestText: "",
         wrappers: [],
+        atoms: [],
       };
     }
 
@@ -1866,7 +2296,7 @@
         ? textEntries[0].chain[commonPrefix - 1]
         : singleStop
           ? stopBlock
-          : element;
+          : root;
 
     const counts = new Map();
     for (const entry of textEntries) {
@@ -1891,6 +2321,7 @@
     }
 
     const wrappers = [];
+    const atoms = [];
     const openUnits = [];
     let plainResult = "";
     let taggedResult = "";
@@ -1914,8 +2345,20 @@
         }
         continue;
       }
+      if (isMathAtom(node)) {
+        const atomIndex = atoms.push(node) - 1;
+        const token = `⟪${atomIndex}⟫`;
+        const plainAtom = normalizeText(node.textContent || "") || token;
+        const sep = plainResult && !/\s$/.test(plainResult) ? " " : "";
+        closeOpenUnits(0);
+        plainResult += sep + plainAtom;
+        taggedResult += sep + token;
+        previousText = node;
+        previousValue = plainAtom;
+        continue;
+      }
       const rawValue = String(node?.nodeValue || "");
-      const keepNewlines = preservesNewlines(node, element);
+      const keepNewlines = preservesNewlines(node, root);
       const value = keepNewlines
         ? normalizeLineBreaks(rawValue)
         : normalizeText(rawValue);
@@ -1934,15 +2377,15 @@
       let separator = "";
       if (plainResult && !plainResult.endsWith("\n")) {
         const prevBlock = previousText
-          ? nearestBlockAncestor(previousText, element)
-          : element;
-        const currBlock = nearestBlockAncestor(node, element);
+          ? nearestBlockAncestor(previousText, root)
+          : root;
+        const currBlock = nearestBlockAncestor(node, root);
         const boundaryText =
           (previousText?.nodeValue?.match(/\s*$/)?.[0] || "") +
           (rawValue.match(/^\s*/)?.[0] || "");
         const boundaryBreaks =
           keepNewlines ||
-          (previousText && preservesNewlines(previousText, element))
+          (previousText && preservesNewlines(previousText, root))
             ? (boundaryText.match(/\r?\n/g) || []).length
             : 0;
         if (boundaryBreaks >= 2) {
@@ -1955,7 +2398,7 @@
               ? "\n\n"
               : "\n";
         } else if (
-          /\s$/.test(previousText?.nodeValue) ||
+          /\s$/.test(previousText?.nodeValue || "") ||
           /^\s/.test(rawValue) ||
           (/[0-9A-Za-z]$/.test(previousValue) && /^[0-9A-Za-z]/.test(value))
         ) {
@@ -2010,26 +2453,76 @@
 
     const plainText = normalizeLineBreaks(plainResult);
     const taggedText = normalizeLineBreaks(taggedResult);
+    const plainWithAtoms = plainText;
     // shortcut: skip inline tagging past 16 segments or literal <N> text, upgrade if rich-text tables need higher limits
     if (
       !wrappers.length ||
       wrappers.length > 16 ||
       /<\/?\d+>/.test(plainText) ||
-      (wrappers.length === 1 && taggedText === `<0>${plainText}</0>`)
+      (wrappers.length === 1 && taggedText === `<0>${plainText}</0>` && !atoms.length)
     ) {
       return {
         container,
-        plainText,
-        requestText: plainText,
+        plainText: plainWithAtoms,
+        requestText: atoms.length ? taggedText.replace(/<\/?\d+>/g, "") : plainWithAtoms,
         wrappers: [],
+        atoms,
       };
     }
     return {
       container,
-      plainText,
+      plainText: plainWithAtoms,
       requestText: taggedText,
       wrappers,
+      atoms,
     };
+  }
+
+  function extractInlineStructure(element) {
+    const nodes = contentNodes(element);
+    return extractInlineStructureFromNodes(nodes, element);
+  }
+
+  function contentNodesForRun(runNodes, root) {
+    const nodes = [];
+    const visit = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        if (!isRenderedTextNode(node, root)) return;
+        if (
+          normalizeText(node.nodeValue) ||
+          (/\r?\n/.test(node.nodeValue) && preservesNewlines(node, root))
+        ) {
+          nodes.push(node);
+        }
+        return;
+      }
+      if (node.nodeType !== 1 && !node.tagName) return;
+      if (node.tagName === "BR") {
+        if (isRenderedTextNode(node, root)) nodes.push(node);
+        return;
+      }
+      if (isMathAtom(node)) {
+        if (isRenderedTextNode(node, root)) nodes.push(node);
+        return;
+      }
+      if (node.matches?.(NON_TEXT_SELECTOR)) return;
+      const style = getComputedStyle(node);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.visibility === "collapse" ||
+        style.contentVisibility === "hidden" ||
+        usesIconFont(style.fontFamily)
+      ) {
+        return;
+      }
+      for (const child of node.childNodes || node.children || []) {
+        visit(child);
+      }
+    };
+    for (const node of runNodes) visit(node);
+    return nodes;
   }
 
   function contentNodes(element) {
@@ -2046,8 +2539,19 @@
             ? NodeFilter.FILTER_ACCEPT
             : NodeFilter.FILTER_REJECT;
         }
+        if (isMathAtom(node)) {
+          return isRenderedTextNode(node, element)
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_REJECT;
+        }
         if (node.nodeType === 1 || node.tagName) {
+          if (node !== element && isMathAtom(node.parentElement)) {
+            return NodeFilter.FILTER_REJECT;
+          }
           return NodeFilter.FILTER_SKIP ?? 3;
+        }
+        if (node.parentElement && node.parentElement !== element && node.parentElement.closest?.(MATH_ATOM_SELECTOR)) {
+          return NodeFilter.FILTER_REJECT;
         }
         if (!isRenderedTextNode(node, element)) {
           return NodeFilter.FILTER_REJECT;
@@ -2084,6 +2588,9 @@
   }
 
   function sourceText(element) {
+    if (!element) return "";
+    if (element.kind === "run") return element.text || "";
+    if (element.kind === "virtual") return element.text || "";
     if (typeof Node === "function" && element instanceof Node) {
       if (!String(element.textContent || "").trim()) return "";
       return cachedInlineStructure(element).plainText;
@@ -2096,22 +2603,43 @@
     return raw;
   }
 
-  function translationRequestFor(element, text) {
-    const { requestText, wrappers } =
-      typeof Node === "function" && element instanceof Node
-        ? cachedInlineStructure(element)
-        : extractInlineStructure(element);
+  function translationRequestFor(target, text) {
+    if (target?.kind === "run") {
+      return {
+        requestText: target.requestText || target.text || text,
+        segmentCount: target.wrappers?.length || 0,
+        atoms: target.atoms || [],
+      };
+    }
+    if (target?.kind === "virtual") {
+      return {
+        requestText: target.text || text,
+        segmentCount: 0,
+        atoms: [],
+      };
+    }
+    const { requestText, wrappers, atoms } =
+      typeof Node === "function" && target instanceof Node
+        ? cachedInlineStructure(target)
+        : extractInlineStructure(target);
     return {
       requestText: requestText || text,
       segmentCount: wrappers.length,
+      atoms,
     };
   }
 
-  function recordMatchesElement(record, settings) {
+  function recordMatchesElement(record, settings, contextKey = "") {
+    if (record.unit?.kind === "run") {
+      return record.unit.nodes.some((node) => node.isConnected);
+    }
+    if (record.unit?.kind === "virtual") {
+      return Boolean(record.element?.isConnected);
+    }
     const text = sourceText(record.element);
     if (text !== record.text) return false;
     const { requestText } = translationRequestFor(record.element, text);
-    return hashCacheKey(requestText, settings) === record.formatKey;
+    return hashCacheKey(requestText, settings, contextKey) === record.formatKey;
   }
 
   function translationAnchor(source) {
@@ -2138,6 +2666,10 @@
   }
 
   function translationAfter(source) {
+    if (!source) return null;
+    if (source.hasAttribute?.(SWAPPED_ATTR) || swappedStates.has(source)) {
+      return source;
+    }
     const anchor = translationAnchor(source);
     const next = anchor.nextElementSibling;
     if (next?.classList?.contains?.(TRANSLATION_CLASS)) return next;
@@ -2228,12 +2760,31 @@
     return check(segments) && sawTag;
   }
 
-  function renderInlineSegments(container, segments, wrappers) {
+  function appendTextWithBreaksAndAtoms(parts, text, atoms = []) {
+    if (!atoms?.length || !/⟪\d+⟫/.test(text)) {
+      appendTextWithBreaks(parts, text);
+      return;
+    }
+    const pieces = String(text || "").split(/(⟪\d+⟫)/g);
+    for (const piece of pieces) {
+      const atomMatch = /^⟪(\d+)⟫$/.exec(piece);
+      if (atomMatch) {
+        const atom = atoms[Number(atomMatch[1])];
+        if (atom?.cloneNode) {
+          parts.push(atom.cloneNode(true));
+          continue;
+        }
+      }
+      if (piece) appendTextWithBreaks(parts, piece);
+    }
+  }
+
+  function renderInlineSegments(container, segments, wrappers, atoms = []) {
     const buildNodes = (items) => {
       const parts = [];
       for (const item of items) {
         if (typeof item === "string") {
-          appendTextWithBreaks(parts, item);
+          appendTextWithBreaksAndAtoms(parts, item, atoms);
           continue;
         }
         const chain = wrappers[item.index];
@@ -2259,33 +2810,7 @@
     container.replaceChildren(...buildNodes(segments));
   }
 
-  function insertTranslation(source, result, translations) {
-    if (!source.isConnected || translationAfter(source)) return;
-    const translation =
-      typeof result === "string" ? result : result?.translation;
-    if (!normalizeText(translation)) return;
-
-    const anchor = translationAnchor(source);
-    const insertInside =
-      anchor === source && shouldInsertTranslationInside(anchor);
-    // A custom element clone can rerender itself and erase the translation;
-    // table cells and flex/grid items insert a clean inner div instead of adding siblings.
-    const usePlainDiv = source.tagName?.includes("-") || insertInside;
-    const translated = usePlainDiv
-      ? document.createElement("div")
-      : source.cloneNode(true);
-    if (usePlainDiv) {
-      if (!insertInside) {
-        translated.className = source.className || "";
-        translated.style.cssText = source.style?.cssText || "";
-      }
-      translated.append(
-        ...Array.from(
-          source.childNodes || source.children || [],
-          (node) => node.cloneNode(true),
-        ),
-      );
-    }
+  function sanitizeTranslatedClone(translated) {
     translated
       .querySelectorAll(NON_TEXT_SELECTOR)
       .forEach((node) => node.remove());
@@ -2351,6 +2876,36 @@
         element.setAttribute("rel", [...rel].join(" "));
       }
     }
+  }
+
+  function insertTranslation(source, result, translations) {
+    if (!source?.isConnected || translationAfter(source)) return null;
+    const translation =
+      typeof result === "string" ? result : result?.translation;
+    if (!normalizeText(translation)) return null;
+
+    const anchor = translationAnchor(source);
+    const insertInside =
+      anchor === source && shouldInsertTranslationInside(anchor);
+    // A custom element clone can rerender itself and erase the translation;
+    // table cells and flex/grid items insert a clean inner div instead of adding siblings.
+    const usePlainDiv = source.tagName?.includes("-") || insertInside;
+    const translated = usePlainDiv
+      ? document.createElement("div")
+      : source.cloneNode(true);
+    if (usePlainDiv) {
+      if (!insertInside) {
+        translated.className = source.className || "";
+        translated.style.cssText = source.style?.cssText || "";
+      }
+      translated.append(
+        ...Array.from(
+          source.childNodes || source.children || [],
+          (node) => node.cloneNode(true),
+        ),
+      );
+    }
+    sanitizeTranslatedClone(translated);
     translated.classList.add(TRANSLATION_CLASS);
     translated.setAttribute("dir", "auto");
     translated.setAttribute("role", "note");
@@ -2368,9 +2923,17 @@
     else anchor.insertAdjacentElement("afterend", translated);
     translations?.add(translated);
     const { container, wrappers } = extractInlineStructure(translated);
+    const { atoms = [] } =
+      typeof Node === "function" && source instanceof Node
+        ? cachedInlineStructure(source)
+        : {};
     const segments = Array.isArray(result?.segments) ? result.segments : null;
     if (hasValidInlineSegments(segments, wrappers.length)) {
-      renderInlineSegments(container, segments, wrappers);
+      renderInlineSegments(container, segments, wrappers, atoms);
+    } else if (atoms.length && /⟪\d+⟫/.test(translation)) {
+      const parts = [];
+      appendTextWithBreaksAndAtoms(parts, translation, atoms);
+      container.replaceChildren(...parts);
     } else {
       assembleTranslatedContent(container, translation);
     }
@@ -2383,10 +2946,278 @@
         });
       });
     }
+    return translated;
+  }
+
+  function liftInsertionAnchor(node, root) {
+    let cur = node;
+    while (cur && cur.parentElement && cur.parentElement !== root) {
+      const parent = cur.parentElement;
+      if (isBlockBox(parent)) break;
+      let hasFollowing = false;
+      for (let sib = cur.nextSibling; sib; sib = sib.nextSibling) {
+        if (sib.nodeType === 3 && !normalizeText(sib.nodeValue)) continue;
+        if (sib.nodeType === 1 && sib.classList?.contains(TRANSLATION_CLASS)) continue;
+        hasFollowing = true;
+        break;
+      }
+      if (hasFollowing) break;
+      cur = parent;
+    }
+    return cur;
+  }
+
+  function insertRunTranslation(unit, result, translations) {
+    const rawLast = [...(unit.nodes || [])].reverse().find((n) => n?.isConnected);
+    if (!rawLast?.parentNode) return null;
+    const anchorNode = liftInsertionAnchor(rawLast, unit.element) || rawLast;
+    if (!anchorNode?.parentNode) return null;
+    if (
+      anchorNode.nextSibling?.nodeType === 1 &&
+      anchorNode.nextSibling.classList?.contains(TRANSLATION_CLASS)
+    ) {
+      return null;
+    }
+    const translation =
+      typeof result === "string" ? result : result?.translation;
+    if (!normalizeText(translation)) return null;
+
+    const translated = document.createElement("div");
+    translated.className = TRANSLATION_CLASS;
+    const parentStyle =
+      typeof getComputedStyle === "function" ? getComputedStyle(unit.element) : null;
+    const isRowFlex =
+      /^(?:flex|inline-flex)$/i.test(String(parentStyle?.display || "")) &&
+      !/^column/i.test(String(parentStyle?.flexDirection || ""));
+    translated.dataset.inlineRun = isRowFlex ? "inline" : "true";
+    translated.setAttribute("dir", "auto");
+    translated.setAttribute("role", "note");
+    const segments = Array.isArray(result?.segments) ? result.segments : null;
+    if (
+      hasValidInlineSegments(segments, unit.wrappers?.length || 0) &&
+      unit.wrappers?.length
+    ) {
+      renderInlineSegments(
+        translated,
+        segments,
+        unit.wrappers,
+        unit.atoms || [],
+      );
+    } else if (unit.atoms?.length && /⟪\d+⟫/.test(translation)) {
+      const parts = [];
+      appendTextWithBreaksAndAtoms(parts, translation, unit.atoms);
+      translated.replaceChildren(...parts);
+    } else {
+      assembleTranslatedContent(translated, translation);
+    }
+    anchorNode.parentNode.insertBefore(translated, anchorNode.nextSibling);
+    translations?.add(translated);
+    unit.translationEl = translated;
+    return translated;
+  }
+
+  function collectTextNodesForSwap(nodes, root) {
+    const out = [];
+    const visit = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        if (isRenderedTextNode(node, root) && normalizeText(node.nodeValue)) {
+          out.push(node);
+        }
+        return;
+      }
+      if (node.nodeType !== 1 && !node.tagName) return;
+      if ((node !== root && node.matches?.(NON_TEXT_SELECTOR)) || isMathAtom(node)) return;
+      const style = getComputedStyle(node);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.visibility === "collapse" ||
+        style.contentVisibility === "hidden" ||
+        usesIconFont(style.fontFamily)
+      ) {
+        return;
+      }
+      for (const child of node.childNodes || node.children || []) {
+        visit(child);
+      }
+    };
+    for (const node of nodes) visit(node);
+    return out;
+  }
+
+  function isMonotonicSegments(segments, expectedCount) {
+    if (!Array.isArray(segments) || !expectedCount) return false;
+    const order = [];
+    const walk = (items) => {
+      for (const item of items) {
+        if (typeof item === "string") continue;
+        order.push(item.index);
+        walk(item.children);
+      }
+    };
+    walk(segments);
+    if (order.length !== expectedCount) return false;
+    return order.every((value, idx) => value === idx);
+  }
+
+  const swappedRefCounts = new WeakMap();
+
+  function applyTranslationOnly(unit, result, swappedSet) {
+    const element = unit.element || unit;
+    if (!element?.isConnected) return null;
+    const translation =
+      typeof result === "string" ? result : result?.translation;
+    if (!normalizeText(translation)) return null;
+    const isSubUnit = unit.kind === "run" || unit.kind === "virtual";
+    const stateKey = isSubUnit ? unit : element;
+    if (swappedStates.has(stateKey)) return stateKey;
+
+    const targetNodes = isSubUnit
+      ? collectTextNodesForSwap(unit.nodes, element)
+      : collectTextNodesForSwap([element], element);
+    if (!targetNodes.length) {
+      // Mock element fallback (textNodes array in tests)
+      if (!isSubUnit && Array.isArray(element.textNodes) && element.textNodes.length) {
+        const snapshots = element.textNodes.map((node) => ({
+          node,
+          originalValue: node.nodeValue,
+        }));
+        swappedStates.set(element, {
+          element,
+          snapshots,
+          prevDir: element.getAttribute("dir"),
+          sourceText: sourceText(element),
+        });
+        swappedRefCounts.set(element, (swappedRefCounts.get(element) || 0) + 1);
+        element.setAttribute(SWAPPED_ATTR, "");
+        element.setAttribute("dir", "auto");
+        element.textNodes[0].nodeValue = translation;
+        for (let i = 1; i < element.textNodes.length; i++) {
+          element.textNodes[i].nodeValue = "";
+        }
+        swappedSet?.add(element);
+        return element;
+      }
+      return null;
+    }
+
+    const snapshots = targetNodes.map((node) => ({
+      node,
+      originalValue: node.nodeValue,
+    }));
+
+    const { container, wrappers, atoms } =
+      isSubUnit
+        ? {
+            container: element,
+            wrappers: unit.wrappers || [],
+            atoms: unit.atoms || [],
+          }
+        : extractInlineStructure(element);
+    const segments = Array.isArray(result?.segments) ? result.segments : null;
+    let savedChildNodes = null;
+
+    if (
+      !isSubUnit &&
+      wrappers.length &&
+      hasValidInlineSegments(segments, wrappers.length)
+    ) {
+      if (isMonotonicSegments(segments, wrappers.length)) {
+        // Monotonic wrappers: mutate text inside each wrapper chain + gaps without removing framework nodes.
+        const usedNodes = new Set();
+        const assignItems = (items) => {
+          const textBuf = [];
+          for (const item of items) {
+            if (typeof item === "string") {
+              textBuf.push(item);
+              continue;
+            }
+            const wrapperEl = wrappers[item.index]?.[0];
+            const innerTexts = wrapperEl
+              ? collectTextNodesForSwap([wrapperEl], wrapperEl)
+              : [];
+            const innerStr = inlineSegmentText(item.children);
+            if (innerTexts.length) {
+              innerTexts[0].nodeValue = innerStr;
+              usedNodes.add(innerTexts[0]);
+              for (let k = 1; k < innerTexts.length; k++) {
+                innerTexts[k].nodeValue = "";
+                usedNodes.add(innerTexts[k]);
+              }
+            }
+            textBuf.push("__WRAP__");
+          }
+          return textBuf;
+        };
+        const gapParts = assignItems(segments).join("").split("__WRAP__");
+        const outerTexts = targetNodes.filter((n) => !usedNodes.has(n));
+        if (outerTexts.length && gapParts.some(Boolean)) {
+          outerTexts.forEach((node, i) => {
+            node.nodeValue =
+              i < gapParts.length
+                ? i === outerTexts.length - 1
+                  ? gapParts.slice(i).join("")
+                  : gapParts[i]
+                : "";
+          });
+        } else if (usedNodes.size === 0) {
+          targetNodes[0].nodeValue = translation;
+          for (let i = 1; i < targetNodes.length; i++) targetNodes[i].nodeValue = "";
+        }
+      } else {
+        // Reordered inline wrappers: snapshot original childNodes and render reordered segments.
+        savedChildNodes = Array.from(container.childNodes || []);
+        renderInlineSegments(container, segments, wrappers, atoms);
+      }
+    } else {
+      targetNodes[0].nodeValue = translation;
+      for (let i = 1; i < targetNodes.length; i++) {
+        targetNodes[i].nodeValue = "";
+      }
+    }
+
+    swappedStates.set(stateKey, {
+      element,
+      container: savedChildNodes ? container : null,
+      savedChildNodes,
+      snapshots,
+      prevDir: element.getAttribute?.("dir") ?? null,
+      sourceText: sourceText(unit),
+    });
+    swappedRefCounts.set(element, (swappedRefCounts.get(element) || 0) + 1);
+    element.setAttribute?.(SWAPPED_ATTR, "");
+    element.setAttribute?.("dir", "auto");
+    swappedSet?.add(stateKey);
+    return stateKey;
+  }
+
+  function restoreTranslationOnly(target) {
+    const state = swappedStates.get(target);
+    if (!state) return false;
+    swappedStates.delete(target);
+    if (state.container && state.savedChildNodes) {
+      state.container.replaceChildren(...state.savedChildNodes);
+    }
+    for (const { node, originalValue } of state.snapshots) {
+      node.nodeValue = originalValue;
+    }
+    const element = state.element;
+    const remaining = Math.max(0, (swappedRefCounts.get(element) || 1) - 1);
+    if (remaining === 0) swappedRefCounts.delete(element);
+    else swappedRefCounts.set(element, remaining);
+    if (element?.isConnected && remaining === 0) {
+      element.removeAttribute?.(SWAPPED_ATTR);
+      if (state.prevDir === null) element.removeAttribute?.("dir");
+      else element.setAttribute?.("dir", state.prevDir);
+    }
+    return true;
   }
 
   function removeTranslation(element) {
-    if (!element?.isConnected || removingTranslations.has(element)) return;
+    if (!element) return;
+    if (restoreTranslationOnly(element)) return;
+    if (!element.isConnected || removingTranslations.has(element)) return;
     if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
       element.remove();
       return;
@@ -2432,10 +3263,18 @@
     );
   }
 
+  function proseLooksLikeHeadlineOrSentence(text) {
+    if (text.length >= 40 || /[.!?。！？:：,，;；]/.test(text)) return true;
+    const cjk = text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) || [];
+    if (cjk.length >= 6) return true;
+    const words = text.split(/\s+/).filter((w) => /\p{L}/u.test(w));
+    return words.length >= 4;
+  }
+
   function isUsefulPageBlock(element, text, targetLanguage = "") {
-    const chrome = element.matches?.(YOUTUBE_COMMENT_SELECTOR)
-      ? element.parentElement?.closest(PAGE_CHROME_SELECTOR)
-      : element.closest(PAGE_CHROME_SELECTOR);
+    const chrome = element?.matches?.(YOUTUBE_COMMENT_SELECTOR)
+      ? element.parentElement?.closest?.(PAGE_CHROME_SELECTOR)
+      : element?.closest?.(PAGE_CHROME_SELECTOR);
     if (
       !pageTextLooksUseful(text) ||
       chrome ||
@@ -2443,23 +3282,22 @@
     ) {
       return false;
     }
-    const outerChrome = element.closest("header, footer");
+    const outerChrome = element?.closest?.("header, footer");
     if (
       outerChrome &&
-      !outerChrome.closest("article, main, [role='main']")
+      !outerChrome.closest?.("article, main, [role='main'], dialog, [role='dialog']")
     ) {
       return false;
     }
-    if (element.matches?.(TITLE_BLOCK_SELECTOR)) return true;
-    const linkedCharacters = element.closest("a")
+    if (element?.matches?.(TITLE_BLOCK_SELECTOR)) return true;
+    const linkedCharacters = element?.closest?.("a")
       ? text.length
-      : [...element.querySelectorAll("a")].reduce(
+      : [...(element?.querySelectorAll?.("a") || [])].reduce(
         (sum, link) => sum + sourceText(link).length,
         0,
       );
-    // ponytail: link density is intentionally conservative; add site rules only
-    // when a regular reading site proves this heuristic wrong.
-    return text.length >= 160 || linkedCharacters / text.length <= 0.8;
+    if (text.length >= 160 || linkedCharacters / text.length <= 0.8) return true;
+    return proseLooksLikeHeadlineOrSentence(text);
   }
 
   function isTranslatablePageBlock(element, roots, text, targetLanguage = "") {
@@ -2467,9 +3305,9 @@
       !element?.isConnected ||
       isSuiteUi(element) ||
       !roots.some((root) => root.contains(element)) ||
-      element.closest(`.${TRANSLATION_CLASS}`) ||
+      element.closest?.(`.${TRANSLATION_CLASS}`) ||
       element.parentElement?.closest?.(POST_TEXT_SELECTOR) ||
-      (!element.matches?.(POST_TEXT_SELECTOR) && element.querySelector(BLOCK_SELECTOR)) ||
+      (!element.matches?.(POST_TEXT_SELECTOR) && element.querySelector?.(BLOCK_SELECTOR)) ||
       (!element.matches?.(TITLE_BLOCK_SELECTOR) &&
         !element.matches?.(POST_TEXT_SELECTOR) &&
         hasNestedTextBlock(element)) ||
@@ -2481,11 +3319,378 @@
     return isUsefulPageBlock(element, text ?? sourceText(element), targetLanguage);
   }
 
+  function isWalkBlockedElement(element, { pageMode = true, onBlocked } = {}) {
+    if (!element || (element.nodeType !== 1 && !element.tagName)) return true;
+    if (
+      element.matches?.(
+        "[data-touch-translate-ui], [class*='touch-image-translate__'], [class*='touch-youtube-translate__']",
+      ) ||
+      element.classList?.contains(TRANSLATION_CLASS) ||
+      element.classList?.contains(INDICATOR_CLASS)
+    ) {
+      return true;
+    }
+    if (element.tagName === "PRE") {
+      const allowPlainPre =
+        pageMode && isPlainTextDocument() && !element.closest?.("article, main, nav");
+      if (!allowPlainPre) return true;
+    } else if (DONT_WALK_TAGS.has(element.tagName)) {
+      return true;
+    }
+    if (
+      element.getAttribute?.("hidden")?.toLowerCase() === "until-found" ||
+      element.getAttribute?.("aria-hidden") === "true" ||
+      element.classList?.contains("sr-only") ||
+      element.classList?.contains("visually-hidden") ||
+      /(?:^|\s)(?:screen-reader|visually-hidden)/i.test(element.className || "") ||
+      element.isContentEditable ||
+      element.getAttribute?.("contenteditable") === "true"
+    ) {
+      return true;
+    }
+    if (pageMode) {
+      if (
+        element.matches?.(PAGE_CHROME_SELECTOR) &&
+        !element.matches?.(YOUTUBE_COMMENT_SELECTOR)
+      ) {
+        return true;
+      }
+      if (
+        (element.tagName === "HEADER" || element.tagName === "FOOTER") &&
+        !element.closest?.("article, main, [role='main'], dialog, [role='dialog']")
+      ) {
+        return true;
+      }
+      if (
+        (element.tagName === "BUTTON" || element.getAttribute?.("role") === "button") &&
+        !element.matches?.(YOUTUBE_COMMENT_SELECTOR) &&
+        !element.querySelector?.(POST_TEXT_SELECTOR)
+      ) {
+        const btnText = normalizeText(element.textContent);
+        if (
+          btnText.length < 48 &&
+          !/[.!?。！？\n]/.test(btnText) &&
+          !hasNestedTextBlock(element)
+        ) {
+          return true;
+        }
+      }
+    }
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(element) : null;
+    if (style) {
+      if (usesIconFont(style.fontFamily)) return true;
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.visibility === "collapse" ||
+        style.contentVisibility === "hidden"
+      ) {
+        onBlocked?.(element);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildRunUnit(runNodes, containerElement, targetLanguage) {
+    const content = contentNodesForRun(runNodes, containerElement);
+    if (!content.length) return null;
+    const structure = extractInlineStructureFromNodes(content, containerElement);
+    const text = structure.plainText;
+    if (!text || !isUsefulPageBlock(containerElement, text, targetLanguage)) {
+      return null;
+    }
+    return {
+      kind: "run",
+      element: containerElement,
+      nodes: [...runNodes],
+      text,
+      requestText: structure.requestText || text,
+      wrappers: structure.wrappers,
+      atoms: structure.atoms,
+      segmentCount: structure.wrappers.length,
+    };
+  }
+
+  function* walkUnitsGenerator(element, { pageMode = true, targetLanguage = "", onBlocked, walkId = "" } = {}) {
+    yield;
+    if (isWalkBlockedElement(element, { pageMode, onBlocked })) {
+      return { hasBlockDescendant: false, units: [] };
+    }
+    if (walkId && element.setAttribute) {
+      element.setAttribute(WALKED_ATTR, walkId);
+    }
+
+    const shadowUnits = [];
+    if (element.shadowRoot) {
+      for (const child of [...element.shadowRoot.children]) {
+        const res = yield* walkUnitsGenerator(child, {
+          pageMode,
+          targetLanguage,
+          onBlocked,
+          walkId,
+        });
+        shadowUnits.push(...res.units);
+      }
+    }
+
+    if (element.matches?.(POST_TEXT_SELECTOR)) {
+      const text = sourceText(element);
+      const valid = text && isUsefulPageBlock(element, text, targetLanguage) && !translationAfter(element);
+      return {
+        hasBlockDescendant: true,
+        units: [...(valid ? [{ kind: "element", element }] : []), ...shadowUnits],
+      };
+    }
+
+    const children = [...(element.childNodes?.length ? element.childNodes : element.children || [])];
+    const collectedUnits = [];
+    let currentRun = [];
+    let hasBlockDescendant = false;
+
+    const flushRun = () => {
+      if (!currentRun.length) return;
+      const runUnit = buildRunUnit(currentRun, element, targetLanguage);
+      currentRun = [];
+      if (runUnit) collectedUnits.push(runUnit);
+    };
+
+    for (const child of children) {
+      if (child.nodeType === 3) {
+        currentRun.push(child);
+        continue;
+      }
+      if (child.nodeType !== 1 && !child.tagName) continue;
+      if (isWalkBlockedElement(child, { pageMode, onBlocked })) continue;
+      if (isMathAtom(child) || ATOMIC_INLINE_TAGS.has(child.tagName)) {
+        currentRun.push(child);
+        continue;
+      }
+      const res = yield* walkUnitsGenerator(child, {
+        pageMode,
+        targetLanguage,
+        onBlocked,
+        walkId,
+      });
+      const childIsBlock = isBlockBox(child) || res.hasBlockDescendant;
+      if (childIsBlock) {
+        hasBlockDescendant = true;
+        flushRun();
+        collectedUnits.push(...res.units);
+      } else {
+        currentRun.push(child);
+      }
+    }
+
+    const isDocumentShell =
+      element === document.body || element === document.documentElement;
+    if (hasBlockDescendant || isDocumentShell) {
+      flushRun();
+      return {
+        hasBlockDescendant: true,
+        units: [...collectedUnits, ...shadowUnits],
+      };
+    }
+
+    if (isBlockBox(element)) {
+      const text = sourceText(element);
+      const valid =
+        text &&
+        !translationAfter(element) &&
+        isUsefulPageBlock(element, text, targetLanguage);
+      return {
+        hasBlockDescendant: true,
+        units: [...(valid ? [{ kind: "element", element }] : []), ...shadowUnits],
+      };
+    }
+
+    return { hasBlockDescendant: false, units: shadowUnits };
+  }
+
+  const nowMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+  async function collectPageUnitsChunked(root, options = {}) {
+    const { budgetMs = WALK_BUDGET_MS, shouldContinue = () => true } = options;
+    const gen = walkUnitsGenerator(root, options);
+    let deadline = nowMs() + budgetMs;
+    let ops = 0;
+    let step = gen.next();
+    while (!step.done) {
+      ops += 1;
+      if (ops % 32 === 0 && nowMs() >= deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (!shouldContinue()) return null;
+        deadline = nowMs() + budgetMs;
+      }
+      step = gen.next();
+    }
+    return step.value.units;
+  }
+
+  function extractVirtualParagraphUnits(element) {
+    if (!element || element.nodeType !== 1) return null;
+    const nodes = contentNodes(element);
+    if (!nodes.length) return null;
+
+    // Detect blank-line delimiters either via preserved \n\n in text nodes or consecutive <br><br>
+    const keepNewlines = preservesNewlines(nodes[0], element);
+    const segments = [];
+    let current = [];
+    let brStreak = 0;
+
+    const flushSegment = () => {
+      const text = extractInlineStructureFromNodes(current, element).plainText;
+      if (text && pageTextLooksUseful(text)) {
+        segments.push({ text, nodes: [...current] });
+      }
+      current = [];
+    };
+
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.tagName === "BR") {
+        brStreak += 1;
+        if (brStreak >= 2) {
+          flushSegment();
+        } else {
+          current.push(node);
+        }
+        continue;
+      }
+      brStreak = 0;
+      const raw = String(node.nodeValue || "");
+      if (keepNewlines && /\r?\n[^\S\r\n]*\r?\n/.test(raw) && typeof node.splitText === "function") {
+        // Record split points only; actual DOM splitting happens right before translation
+        const parts = raw.split(/(\r?\n[^\S\r\n]*\r?\n+)/);
+        let offset = 0;
+        for (let p = 0; p < parts.length; p++) {
+          const part = parts[p];
+          const len = part.length;
+          if (p % 2 === 1) {
+            flushSegment();
+          } else if (normalizeLineBreaks(part)) {
+            current.push({
+              isTextSlice: true,
+              node,
+              startOffset: offset,
+              endOffset: offset + len,
+              nodeValue: part,
+              parentElement: node.parentElement,
+              tagName: node.tagName,
+            });
+          }
+          offset += len;
+        }
+        continue;
+      }
+      current.push(node);
+    }
+    flushSegment();
+    return segments.length >= 2 ? segments : null;
+  }
+
+  function materializeVirtualParagraphSplits(element) {
+    if (virtualSplits.has(element)) return virtualSplits.get(element);
+    const rawSegments = extractVirtualParagraphUnits(element);
+    if (!rawSegments) return null;
+
+    // Split text nodes from end to start so earlier offsets remain valid
+    const splitTargets = new Map();
+    for (const seg of rawSegments) {
+      for (const item of seg.nodes) {
+        if (item?.isTextSlice) {
+          let list = splitTargets.get(item.node);
+          if (!list) {
+            list = [];
+            splitTargets.set(item.node, list);
+          }
+          list.push(item);
+        }
+      }
+    }
+
+    const records = [];
+    for (const [textNode, slices] of splitTargets) {
+      const parent = textNode.parentNode;
+      if (!parent) continue;
+      const originalValue = textNode.data;
+      const tails = [];
+      const sorted = [...slices].sort((a, b) => b.startOffset - a.startOffset);
+      for (const slice of sorted) {
+        if (slice.endOffset < textNode.data.length) {
+          tails.unshift(textNode.splitText(slice.endOffset));
+        }
+        if (slice.startOffset > 0) {
+          const piece = textNode.splitText(slice.startOffset);
+          tails.unshift(piece);
+          slice.liveNode = piece;
+        } else {
+          slice.liveNode = textNode;
+        }
+      }
+      records.push({ node: textNode, parent, originalValue, tails });
+    }
+
+    const units = rawSegments.map((seg, idx) => {
+      const liveNodes = seg.nodes.map((item) => (item?.isTextSlice ? item.liveNode : item));
+      return {
+        kind: "virtual",
+        element,
+        id: idx,
+        nodes: liveNodes,
+        text: seg.text,
+        requestText: seg.text,
+        segmentCount: 0,
+      };
+    });
+    const entry = { element, records, units };
+    virtualSplits.set(element, entry);
+    return entry;
+  }
+
+  function restoreVirtualSplits(element) {
+    const entry = virtualSplits.get(element);
+    if (!entry) return;
+    virtualSplits.delete(element);
+    for (const rec of entry.records) {
+      for (const tail of rec.tails) {
+        if (tail.parentNode) tail.remove();
+      }
+      if (rec.node.parentNode) rec.node.data = rec.originalValue;
+    }
+  }
+
   // Source: src/text/jobs.js
 
   const pendingJobs = new WeakMap();
   const swipeBatch = new Map();
   let swipeBatchTimer;
+
+  function unitHostElement(unitOrElement) {
+    return unitOrElement?.element || unitOrElement;
+  }
+
+  function unitKeyFor(unitOrElement) {
+    if (unitOrElement?.kind === "run" || unitOrElement?.kind === "virtual") {
+      return unitOrElement;
+    }
+    return unitOrElement?.element || unitOrElement;
+  }
+
+  function unitHasTranslation(unit) {
+    if (!unit) return false;
+    if (unit.kind === "run" || unit.kind === "virtual") {
+      return Boolean(
+        unit.translationEl?.isConnected ||
+          (typeof swappedStates !== "undefined" && swappedStates.has(unit)),
+      );
+    }
+    const el = unitHostElement(unit);
+    return Boolean(typeof translationAfter === "function" && translationAfter(el));
+  }
 
   function trackJob(job, task) {
     job.task = task;
@@ -2502,34 +3707,39 @@
     if (abortWhenUnused && !request.jobs.size) request.abort();
   }
 
-  function beginJob(element, committed = false) {
-    const existing = pendingJobs.get(element);
+  function beginJob(unitOrElement, committed = false) {
+    const key = unitKeyFor(unitOrElement);
+    const hostEl = unitHostElement(unitOrElement);
+    const existing = pendingJobs.get(key);
     if (existing) return existing;
     const job = {
-      ariaBusy: element.getAttribute("aria-busy"),
+      ariaBusy: hostEl.getAttribute("aria-busy"),
       cancelled: false,
-      element,
+      element: hostEl,
+      key,
+      unit: unitOrElement?.kind ? unitOrElement : { kind: "element", element: hostEl },
       indicatorTimer: undefined,
       request: undefined,
       task: undefined,
     };
-    pendingJobs.set(element, job);
-    element.setAttribute("aria-busy", "true");
+    pendingJobs.set(key, job);
+    hostEl.setAttribute("aria-busy", "true");
     if (committed) {
-      showIndicator(element, "committed");
+      showIndicator(hostEl, "committed");
       job.indicatorTimer = setTimeout(() => {
-        if (pendingJobs.get(element) === job) showIndicator(element, "loading");
+        if (pendingJobs.get(key) === job) showIndicator(hostEl, "loading");
       }, COMMIT_HOLD_MS);
     } else {
-      showIndicator(element, "loading");
+      showIndicator(hostEl, "loading");
     }
     return job;
   }
 
   function settleJob(job, state = "done") {
-    if (pendingJobs.get(job.element) !== job) return;
+    const key = job.key || job.element;
+    if (pendingJobs.get(key) !== job) return;
     clearTimeout(job.indicatorTimer);
-    pendingJobs.delete(job.element);
+    pendingJobs.delete(key);
     detachJob(job);
     restoreAriaBusy(job);
     if (state === "error") {
@@ -2539,21 +3749,59 @@
     }
   }
 
-  function cancelJob(element) {
-    const job = pendingJobs.get(element);
+  function cancelJob(unitOrElement) {
+    const key = unitKeyFor(unitOrElement);
+    const job = pendingJobs.get(key);
     if (!job) return false;
     job.cancelled = true;
     clearTimeout(job.indicatorTimer);
-    pendingJobs.delete(element);
-    swipeBatch.delete(element);
+    pendingJobs.delete(key);
+    swipeBatch.delete(key);
     detachJob(job, true);
     restoreAriaBusy(job);
-    removeIndicator(element);
+    removeIndicator(job.element);
     if (!swipeBatch.size && swipeBatchTimer) {
       clearTimeout(swipeBatchTimer);
       swipeBatchTimer = undefined;
     }
     return true;
+  }
+
+  function applyResolvedUnit(unit, result, mode, task) {
+    if (mode === "translationOnly" && typeof applyTranslationOnly === "function") {
+      applyTranslationOnly(unit, result, task?.swapped);
+    } else if (
+      (unit.kind === "run" || unit.kind === "virtual") &&
+      typeof insertRunTranslation === "function"
+    ) {
+      insertRunTranslation(unit, result, task?.translations);
+    } else {
+      insertTranslation(unit.element, result, task?.translations);
+    }
+    if (task?.results) {
+      task.results.set(unitKeyFor(unit), { unit, result });
+    }
+  }
+
+  function switchTaskDisplayMode(task, nextMode) {
+    if (!task?.results) return;
+    for (const entry of task.results.values()) {
+      const { unit, result } = entry;
+      if (!unit?.element?.isConnected) continue;
+      if (typeof restoreTranslationOnly === "function") {
+        restoreTranslationOnly(unitKeyFor(unit));
+      }
+      if (unit.kind === "run" || unit.kind === "virtual") {
+        if (unit.translationEl?.isConnected) unit.translationEl.remove();
+        unit.translationEl = null;
+      } else {
+        const existing = translationAfter(unit.element);
+        if (existing && existing !== unit.element && existing.isConnected) {
+          existing.remove();
+        }
+      }
+      applyResolvedUnit(unit, result, nextMode, task);
+    }
   }
 
   async function translateElements(
@@ -2568,37 +3816,104 @@
       return;
     }
 
+    const prefs =
+      typeof loadTextPreferences === "function"
+        ? loadTextPreferences()
+        : { mode: "bilingual", smartContext: false };
+    const activeMode = currentTask.mode || prefs.mode;
+    const useSmartContext =
+      currentTask.smartContext !== undefined
+        ? currentTask.smartContext
+        : prefs.smartContext;
+
+    let smartContext = null;
+    if (useSmartContext && typeof getOrCreateWebPageSummary === "function") {
+      try {
+        smartContext = await getOrCreateWebPageSummary(
+          settings,
+          currentTask.abortController?.signal,
+        );
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          [...currentTask.jobs].forEach((job) => settleJob(job));
+          return;
+        }
+      }
+    }
+    if (currentTask.cancelled) {
+      [...currentTask.jobs].forEach((job) => settleJob(job));
+      return;
+    }
+    const requestContext = smartContext
+      ? { ...smartContext, smartContext: true, allowSentinel: Boolean(currentTask.autoPage) }
+      : currentTask.autoPage
+        ? { smartContext: false, allowSentinel: true }
+        : null;
+    const contextKey =
+      typeof contextHashFor === "function" ? contextHashFor(requestContext) : "";
+
+    const expandedUnits = [];
+    for (const item of elements) {
+      if (item?.kind) {
+        expandedUnits.push(item);
+        continue;
+      }
+      const textLen = (sourceText(item) || "").length;
+      if (
+        item &&
+        !item.matches?.(POST_TEXT_SELECTOR) &&
+        typeof extractVirtualParagraphUnits === "function" &&
+        typeof materializeVirtualParagraphSplits === "function" &&
+        textLen >= 240 &&
+        extractVirtualParagraphUnits(item)
+      ) {
+        const split = materializeVirtualParagraphSplits(item);
+        if (split?.units?.length >= 2) {
+          currentTask.virtualElements?.add(item);
+          const claimed = claimedJobs.get(item);
+          if (claimed) settleJob(claimed);
+          expandedUnits.push(...split.units);
+          continue;
+        }
+      }
+      expandedUnits.push({ kind: "element", element: item });
+    }
+
     let cache = loadCache();
     const records = [];
+    const chunkedAssemblies = new Map();
     const oversized = [];
     let completed = 0;
-    for (const element of elements) {
-      const claimedJob = claimedJobs.get(element);
-      if (!element?.isConnected || translationAfter(element)) {
+
+    for (const unit of expandedUnits) {
+      const element = unitHostElement(unit);
+      const keyObj = unitKeyFor(unit);
+      const claimedJob = claimedJobs.get(keyObj) || claimedJobs.get(element);
+      if (!element?.isConnected || unitHasTranslation(unit)) {
         if (claimedJob) settleJob(claimedJob);
         continue;
       }
-      const currentJob = pendingJobs.get(element);
+      const currentJob = pendingJobs.get(keyObj);
       if (currentJob && currentJob !== claimedJob) continue;
-      const text = sourceText(element);
-      if (text.length < 2) {
+      const text = sourceText(unit.kind === "element" ? element : unit);
+      if (!text || text.length < 2) {
         if (claimedJob) settleJob(claimedJob);
         continue;
       }
-      const key = hashCacheKey(text, settings);
+      const key = hashCacheKey(text, settings, contextKey);
       const { requestText, segmentCount } = translationRequestFor(
-        element,
+        unit.kind === "element" ? element : unit,
         text,
       );
-      const formatKey = hashCacheKey(requestText, settings);
+      const formatKey = hashCacheKey(requestText, settings, contextKey);
       const cached = cache[key];
       if (
         typeof cached?.translation === "string" &&
         cached.translation &&
         (!segmentCount || cached.formatKey === formatKey)
       ) {
-        insertTranslation(
-          element,
+        applyResolvedUnit(
+          unit,
           {
             translation: cached.translation,
             segments:
@@ -2606,20 +3921,52 @@
                 ? cached.segments
                 : null,
           },
-          currentTask.translations,
+          activeMode,
+          currentTask,
         );
         if (claimedJob) settleJob(claimedJob);
         completed += 1;
       } else if (requestText.length > BATCH_MAX_CHARS) {
-        // ponytail: reject oversized blocks; add sentence chunking only when
-        // real pages justify the marker and cancellation complexity.
-        const job = claimedJob || beginJob(element);
+        if (typeof splitOversizedText === "function") {
+          const parts = splitOversizedText(text, BATCH_MAX_CHARS);
+          if (parts.length > 1) {
+            const job = claimedJob || beginJob(unit);
+            if (!claimedJob) trackJob(job, currentTask);
+            const assembly = {
+              unit,
+              job,
+              key,
+              formatKey,
+              parts: new Array(parts.length),
+              remaining: parts.length,
+            };
+            chunkedAssemblies.set(unit, assembly);
+            parts.forEach((partText, partIndex) => {
+              const partKey = hashCacheKey(partText, settings, contextKey);
+              records.push({
+                element,
+                unit,
+                formatKey: partKey,
+                job,
+                key: partKey,
+                requestText: partText,
+                segmentCount: 0,
+                text: partText,
+                assembly,
+                partIndex,
+              });
+            });
+            continue;
+          }
+        }
+        const job = claimedJob || beginJob(unit);
         if (!claimedJob) trackJob(job, currentTask);
         settleJob(job, "error");
         oversized.push(requestText.length);
       } else {
         records.push({
           element,
+          unit,
           formatKey,
           job: claimedJob,
           key,
@@ -2630,7 +3977,10 @@
       }
     }
 
-    const total = completed + records.length;
+    const seenUnits = new Set();
+    for (const r of records) seenUnits.add(r.unit || r.element);
+    const total = completed + seenUnits.size;
+
     if (!total) {
       if (oversized.length) throw oversizedBlocksError(oversized);
       if (showProgress) toast("No new translatable blocks found");
@@ -2640,6 +3990,7 @@
     if (showProgress) {
       toast(`Translating ${completed}/${activeTotal}`, 0);
     }
+    if (currentTask.pill) updatePagePill(currentTask, completed, activeTotal);
 
     const applyResolvedPairs = (pairs) => {
       const cacheEntries = {};
@@ -2649,9 +4000,11 @@
           group.segmentCount,
         );
         const unchanged =
-          typeof comparableText === "function"
-            ? comparableText(result.translation) === comparableText(group.text)
-            : result.translation === group.text;
+          typeof isNoTranslationResult === "function"
+            ? isNoTranslationResult(result.translation, group.text, currentTask.autoPage)
+            : typeof comparableText === "function"
+              ? comparableText(result.translation) === comparableText(group.text)
+              : result.translation === group.text;
         if (!unchanged) {
           cacheEntries[group.key] = {
             ...result,
@@ -2660,25 +4013,46 @@
           };
         }
         for (const record of group.entries) {
-          const { element, formatKey, job } = record;
-          if (pendingJobs.get(element) !== job || job.cancelled) {
-            activeTotal -= 1;
+          const { element, unit, formatKey, job, assembly, partIndex } = record;
+          const jobKey = unitKeyFor(unit || element);
+          if (pendingJobs.get(jobKey) !== job || job.cancelled) {
+            if (!assembly) activeTotal -= 1;
             continue;
           }
-          if (!recordMatchesElement(record, settings)) {
+          if (assembly) {
+            assembly.parts[partIndex] = unchanged ? record.text : result.translation;
+            assembly.remaining -= 1;
+            if (assembly.remaining <= 0) {
+              const combined = assembly.parts.join("\n\n");
+              const finalResult = { translation: combined, segments: null };
+              cacheEntries[assembly.key] = {
+                ...finalResult,
+                formatKey: assembly.formatKey,
+                at: Date.now(),
+              };
+              const liveMode = currentTask.mode || activeMode;
+              applyResolvedUnit(assembly.unit, finalResult, liveMode, currentTask);
+              settleJob(job);
+              completed += 1;
+            }
+            continue;
+          }
+          if (!recordMatchesElement(record, settings, contextKey)) {
             settleJob(job);
             activeTotal -= 1;
             continue;
           }
           if (!unchanged || !currentTask.autoPage) {
-            insertTranslation(
-              element,
+            const liveMode = currentTask.mode || activeMode;
+            applyResolvedUnit(
+              unit || { kind: "element", element },
               {
                 translation: result.translation,
                 segments:
                   formatKey === group.formatKey ? result.segments : null,
               },
-              currentTask.translations,
+              liveMode,
+              currentTask,
             );
           }
           settleJob(job);
@@ -2691,6 +4065,7 @@
       if (showProgress) {
         toast(`Translating ${completed}/${activeTotal}`, 0);
       }
+      if (currentTask.pill) updatePagePill(currentTask, completed, activeTotal);
     };
 
     const batches = makeBatches(groupRecords(records), showProgress);
@@ -2704,35 +4079,36 @@
         for (const group of batch) {
           const entries = [];
           for (const record of group.entries) {
-            const { element } = record;
+            const { element, unit } = record;
+            const jobKey = unitKeyFor(unit || element);
             let { job } = record;
             if (!element.isConnected) {
               if (job) settleJob(job);
-              activeTotal -= 1;
+              if (!record.assembly) activeTotal -= 1;
               continue;
             }
-            if (translationAfter(element)) {
+            if (!record.assembly && unitHasTranslation(unit || element)) {
               if (job) settleJob(job);
               completed += 1;
               continue;
             }
-            if (!recordMatchesElement(record, settings)) {
+            if (!record.assembly && !recordMatchesElement(record, settings, contextKey)) {
               if (job) settleJob(job);
               activeTotal -= 1;
               continue;
             }
-            const currentJob = pendingJobs.get(element);
+            const currentJob = pendingJobs.get(jobKey);
             if (job) {
               if (currentJob !== job) {
-                activeTotal -= 1;
+                if (!record.assembly) activeTotal -= 1;
                 continue;
               }
             } else {
               if (currentJob) {
-                activeTotal -= 1;
+                if (!record.assembly) activeTotal -= 1;
                 continue;
               }
-              job = beginJob(element);
+              job = beginJob(unit || element);
               trackJob(job, currentTask);
             }
             entries.push({ ...record, job });
@@ -2744,6 +4120,7 @@
         const request = requestTranslations(
           activeBatch.map((group) => group.requestText || group.text),
           settings,
+          requestContext,
         );
         const activeRequest = { abort: request.abort, jobs: new Set() };
         activeBatch.forEach((group) =>
@@ -2795,7 +4172,7 @@
           } else {
             responseError ||= error;
             activeBatch[0].entries.forEach(({ job }) => {
-              if (pendingJobs.get(job.element) !== job || job.cancelled) return;
+              if (pendingJobs.get(job.key || job.element) !== job || job.cancelled) return;
               failedJobs.push(job);
               settleJob(job, "error");
               activeTotal -= 1;
@@ -2824,7 +4201,7 @@
       }
       const remainingJobs = [...currentTask.jobs];
       const failedElements = [...failedJobs, ...remainingJobs]
-        .filter((job) => !pendingJobs.has(job.element) || pendingJobs.get(job.element) === job)
+        .filter((job) => !pendingJobs.has(job.key || job.element) || pendingJobs.get(job.key || job.element) === job)
         .map((job) => job.element)
         .filter((element) => element?.isConnected && !translationAfter(element));
       remainingJobs.forEach((job) => settleJob(job, "error"));
@@ -2837,72 +4214,287 @@
     if (showProgress && !currentTask.cancelled) {
       toast(`Translated ${completed} blocks`);
     }
+    if (currentTask.pill && !currentTask.cancelled) {
+      updatePagePill(currentTask);
+    }
   }
-
 
   function flushSwipeBatch() {
     swipeBatchTimer = undefined;
     const claimedJobs = new Map(
       [...swipeBatch].filter(
-        ([element, job]) => pendingJobs.get(element) === job,
+        ([key, job]) => pendingJobs.get(key) === job,
       ),
     );
     swipeBatch.clear();
     if (!claimedJobs.size) return;
-    translateElements([...claimedJobs.keys()], { claimedJobs }).catch(
-      reportError,
-    );
+    const targets = [...claimedJobs.values()].map((job) => job.unit || job.element);
+    translateElements(targets, { claimedJobs }).catch(reportError);
   }
 
-  function scheduleTranslation(element) {
-    const job = beginJob(element, true);
-    swipeBatch.set(element, job);
+  function scheduleTranslation(unitOrElement) {
+    const key = unitKeyFor(unitOrElement);
+    const job = beginJob(unitOrElement, true);
+    swipeBatch.set(key, job);
     clearTimeout(swipeBatchTimer);
     swipeBatchTimer = setTimeout(flushSwipeBatch, SWIPE_BATCH_MS);
   }
 
-  function handleSwipe(element) {
-    if (!element?.isConnected) return;
-    if (element.classList.contains(TRANSLATION_CLASS)) {
-      removeTranslation(element);
+  function handleSwipe(unitOrElement) {
+    const hostEl = unitHostElement(unitOrElement);
+    if (!hostEl?.isConnected) return;
+    if (hostEl.classList?.contains(TRANSLATION_CLASS)) {
+      removeTranslation(hostEl);
       return;
     }
-    if (cancelJob(element)) return;
-    const existing = translationAfter(element);
+    if (typeof restoreTranslationOnly === "function" && restoreTranslationOnly(unitKeyFor(unitOrElement))) {
+      removeIndicator(hostEl);
+      return;
+    }
+    if (cancelJob(unitOrElement)) return;
+    if (unitOrElement.kind === "run") {
+      if (unitOrElement.translationEl?.isConnected) {
+        removeTranslation(unitOrElement.translationEl);
+        unitOrElement.translationEl = null;
+        removeIndicator(hostEl);
+        return;
+      }
+      scheduleTranslation(unitOrElement);
+      return;
+    }
+    const existing = translationAfter(hostEl);
     if (existing) {
       removeTranslation(existing);
-      removeIndicator(element);
+      removeIndicator(hostEl);
       return;
     }
-    scheduleTranslation(element);
+    scheduleTranslation(unitOrElement);
   }
 
   let pageTask;
   function undoPageTranslations(task) {
-    task.translations.forEach(removeTranslation);
-    task.translations.clear();
+    task.translations?.forEach(removeTranslation);
+    task.translations?.clear();
+    if (typeof restoreTranslationOnly === "function") {
+      task.swapped?.forEach((target) => restoreTranslationOnly(target));
+      task.swapped?.clear();
+    }
+    if (typeof restoreVirtualSplits === "function") {
+      task.virtualElements?.forEach((el) => restoreVirtualSplits(el));
+      task.virtualElements?.clear();
+    }
+    task.results?.clear();
   }
 
-  function observePageBlocks(task) {
-    const roots = pageContentRoots();
-    const elements = document.querySelectorAll(BLOCK_SELECTOR);
-    let count = 0;
-    for (const element of elements) {
-      if (
-        !task.observedBlocks.has(element) &&
-        isTranslatablePageBlock(
-          element,
-          roots,
-          undefined,
-          task.settings?.targetLanguage,
-        )
-      ) {
-        task.observedBlocks.add(element);
-        task.intersectionObserver.observe(element);
-        count += 1;
-      }
+  function collectRenderedBoxes(element, out = []) {
+    for (const child of [
+      ...(element.children || []),
+      ...(element.shadowRoot?.children || []),
+    ]) {
+      if (child.getClientRects?.().length) out.push(child);
+      else collectRenderedBoxes(child, out);
     }
-    return count;
+    return out;
+  }
+
+  function observeUnitWithViewport(task, unit) {
+    const el = unit.element;
+    if (!el?.isConnected) return;
+    if (unit.kind === "element" && (el.getClientRects?.().length || 0) > 0) {
+      task.elementToUnit.set(el, unit);
+      task.intersectionObserver.observe(el);
+      return;
+    }
+    const boxes =
+      (el.getClientRects?.().length || 0) > 0
+        ? [el]
+        : collectRenderedBoxes(el);
+    const targets = boxes.length ? boxes : [el];
+    for (const box of targets) {
+      let set = task.boxToUnits.get(box);
+      if (!set) {
+        set = new Set();
+        task.boxToUnits.set(box, set);
+      }
+      set.add(unit);
+      task.boxObserver.observe(box);
+    }
+  }
+
+  function expandVirtualUnitForPage(task, unit) {
+    if (
+      unit.kind !== "element" ||
+      unit.element.matches?.(POST_TEXT_SELECTOR) ||
+      typeof extractVirtualParagraphUnits !== "function" ||
+      typeof materializeVirtualParagraphSplits !== "function"
+    ) {
+      return [unit];
+    }
+    const len = sourceText(unit.element).length;
+    if (len < 280) return [unit];
+    if (!extractVirtualParagraphUnits(unit.element)) return [unit];
+    const split = materializeVirtualParagraphSplits(unit.element);
+    if (!split?.units?.length || split.units.length < 2) return [unit];
+    task.virtualElements.add(unit.element);
+    return split.units;
+  }
+
+  async function observePageBlocks(task) {
+    if (task.observing || task.cancelled) return 0;
+    task.observing = true;
+    try {
+      const roots = [document.body || document.documentElement].filter(Boolean);
+      let count = 0;
+      const targetLanguage = task.settings?.targetLanguage || "";
+      const walkGenId = `${task.walkId}-${++task.walkPass}`;
+
+      const collected = [];
+      for (const root of roots) {
+        if (typeof collectPageUnitsChunked === "function") {
+          const units = await collectPageUnitsChunked(root, {
+            pageMode: true,
+            targetLanguage,
+            walkId: walkGenId,
+            onBlocked: (el) => task.blockedElements.add(el),
+            shouldContinue: () => !task.cancelled,
+          });
+          if (!units || task.cancelled) return count;
+          collected.push(...units);
+        }
+      }
+
+      for (const unit of collected) {
+        if (task.cancelled) return count;
+        if (unit.kind === "element") {
+          if (task.observedElements.has(unit.element)) continue;
+          task.observedElements.add(unit.element);
+          if (unit.element.getRootNode?.() instanceof ShadowRoot) {
+            addStyles(unit.element.getRootNode());
+          }
+          // Huge virtual containers split before viewport observation so they translate incrementally on scroll
+          const expanded =
+            sourceText(unit.element).length > BATCH_MAX_CHARS
+              ? expandVirtualUnitForPage(task, unit)
+              : [unit];
+          for (const subUnit of expanded) {
+            observeUnitWithViewport(task, subUnit);
+            count += 1;
+          }
+        } else {
+          const runSig = `${unit.nodes?.[0]?.nodeValue || ""}\u0000${unit.text}`;
+          let seenRuns = task.observedRuns.get(unit.element);
+          if (!seenRuns) {
+            seenRuns = new Set();
+            task.observedRuns.set(unit.element, seenRuns);
+          }
+          if (seenRuns.has(runSig)) continue;
+          seenRuns.add(runSig);
+          observeUnitWithViewport(task, unit);
+          count += 1;
+        }
+      }
+      if (task.pill) updatePagePill(task);
+      return count;
+    } finally {
+      task.observing = false;
+    }
+  }
+
+  function updatePagePill(task, done = null, total = null) {
+    const pill = task?.pill;
+    if (!pill?.isConnected) return;
+    const status = pill.querySelector('[data-role="status"]');
+    const modeBtn = pill.querySelector('[data-action="mode"]');
+    const ctxBtn = pill.querySelector('[data-action="context"]');
+    if (status) {
+      const count = task.results?.size || 0;
+      status.textContent =
+        done !== null && total !== null && done < total
+          ? `譯 ${done}/${total}`
+          : count > 0
+            ? `已譯 ${count}`
+            : "翻譯中";
+    }
+    if (modeBtn) {
+      modeBtn.textContent = task.mode === "translationOnly" ? "譯文" : "雙語";
+      modeBtn.setAttribute("aria-pressed", String(task.mode === "translationOnly"));
+    }
+    if (ctxBtn) {
+      ctxBtn.setAttribute("aria-pressed", String(Boolean(task.smartContext)));
+    }
+  }
+
+  function mountPagePill(task) {
+    removePagePill(task);
+    const pill = document.createElement("div");
+    pill.className = PILL_CLASS;
+    pill.dataset.touchTranslateUi = "";
+    pill.setAttribute("role", "region");
+    pill.setAttribute("aria-label", "Touch Translate page controls");
+
+    const status = document.createElement("span");
+    status.dataset.role = "status";
+    status.textContent = "準備中";
+
+    const modeBtn = document.createElement("button");
+    modeBtn.type = "button";
+    modeBtn.dataset.action = "mode";
+    modeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (task.cancelled) return;
+      task.mode = task.mode === "translationOnly" ? "bilingual" : "translationOnly";
+      if (typeof saveTextPreferences === "function") {
+        saveTextPreferences({ mode: task.mode });
+      }
+      switchTaskDisplayMode(task, task.mode);
+      updatePagePill(task);
+      toast(task.mode === "translationOnly" ? "Switched to translation-only" : "Switched to bilingual");
+    });
+
+    const ctxBtn = document.createElement("button");
+    ctxBtn.type = "button";
+    ctxBtn.dataset.action = "context";
+    ctxBtn.textContent = "AI";
+    ctxBtn.title = "Toggle AI Smart Context";
+    ctxBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (task.cancelled) return;
+      task.smartContext = !task.smartContext;
+      if (typeof saveTextPreferences === "function") {
+        saveTextPreferences({ smartContext: task.smartContext });
+      }
+      updatePagePill(task);
+      toast(
+        task.smartContext
+          ? "AI Smart Context enabled (applies to new blocks)"
+          : "AI Smart Context disabled",
+      );
+      if (task.smartContext && typeof getOrCreateWebPageSummary === "function") {
+        void getOrCreateWebPageSummary(task.settings, task.abortController?.signal).catch(() => {});
+      }
+    });
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.dataset.action = "stop";
+    stopBtn.setAttribute("aria-label", "Stop page translation");
+    stopBtn.textContent = "✕";
+    stopBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      stopPageTranslation(task, "Automatic page translation undone", true);
+    });
+
+    pill.append(status, modeBtn, ctxBtn, stopBtn);
+    document.documentElement.dataset.touchTranslatePillActive = "true";
+    document.documentElement.append(pill);
+    task.pill = pill;
+    updatePagePill(task);
+  }
+
+  function removePagePill(task) {
+    if (task?.pill?.isConnected) task.pill.remove();
+    if (task) task.pill = null;
+    delete document.documentElement?.dataset?.touchTranslatePillActive;
   }
 
   function stopPageTranslation(
@@ -2912,11 +4504,14 @@
   ) {
     if (pageTask === task) pageTask = undefined;
     task.cancelled = true;
+    task.abortController?.abort();
     clearTimeout(task.refreshTimer);
     clearTimeout(task.scheduleTimer);
     task.observer?.disconnect();
     task.intersectionObserver?.disconnect();
-    [...task.jobs].forEach((job) => cancelJob(job.element));
+    task.boxObserver?.disconnect();
+    removePagePill(task);
+    [...task.jobs].forEach((job) => cancelJob(job.key || job.element));
     if (removeTranslations) undoPageTranslations(task);
     if (message) toast(message);
   }
@@ -2927,31 +4522,24 @@
       task.rerun = true;
       return;
     }
-    const roots = pageContentRoots();
     const viewportHeight =
       innerHeight || document.documentElement.clientHeight;
-    const blocks = [...task.pendingBlocks]
-      .filter((element) => {
-        const eligible = isTranslatablePageBlock(
-          element,
-          roots,
-          undefined,
-          task.settings?.targetLanguage,
-        );
-        if (!eligible) task.observedBlocks.delete(element);
-        return eligible;
+    const units = [...task.pendingUnits]
+      .filter((unit) => {
+        const el = unit.element;
+        return Boolean(el?.isConnected && !unitHasTranslation(unit));
       })
-      .map((element) => ({
-        element,
-        rect: element.getBoundingClientRect(),
+      .map((unit) => ({
+        unit,
+        rect: unit.element.getBoundingClientRect(),
       }))
       .sort((a, b) =>
         compareViewportPriority(a.rect, b.rect, viewportHeight),
       )
-      .map(({ element }) => element);
-    task.pendingBlocks.clear();
-    if (!blocks.length) return;
-    task.running = translateElements(blocks, {
+      .map(({ unit }) => unit);
+    task.pendingUnits.clear();
+    if (!units.length) return;
+    task.running = translateElements(units, {
       showProgress,
       task,
     })
@@ -2980,30 +4568,48 @@
     }
     const settings = await readySettings();
     if (!settings) return;
+    const prefs =
+      typeof loadTextPreferences === "function"
+        ? loadTextPreferences()
+        : { mode: "bilingual", smartContext: false };
     const task = {
       autoPage: true,
       cancelled: false,
+      abortController: typeof AbortController === "function" ? new AbortController() : null,
       initialRun: true,
       jobs: new Set(),
-      observedBlocks: new WeakSet(),
-      pendingBlocks: new Set(),
+      mode: prefs.mode,
+      smartContext: prefs.smartContext,
+      walkId: `w${Date.now().toString(36)}`,
+      walkPass: 0,
+      observedElements: new WeakSet(),
+      observedRuns: new WeakMap(),
+      blockedElements: new Set(),
+      elementToUnit: new WeakMap(),
+      boxToUnits: new WeakMap(),
+      pendingUnits: new Set(),
+      results: new Map(),
       rerun: false,
       settings,
       translations: new Set(),
+      swapped: new Set(),
+      virtualElements: new Set(),
     };
     task.schedule = () => {
       clearTimeout(task.scheduleTimer);
+      const delay = task.initialRun ? 16 : 60;
       task.scheduleTimer = setTimeout(() => {
         const isFirst = task.initialRun;
         task.initialRun = false;
         runPageTranslation(task, isFirst);
-      }, 60);
+      }, delay);
     };
     const isOwnNode = (node) =>
       node?.nodeType === 1 &&
       (isSuiteUi(node) ||
         node.classList?.contains(TRANSLATION_CLASS) ||
-        node.classList?.contains(INDICATOR_CLASS));
+        node.classList?.contains(INDICATOR_CLASS) ||
+        node.classList?.contains(PILL_CLASS));
     const isOwnMutation = (record) => {
       if (
         isOwnNode(record.target) ||
@@ -3030,7 +4636,7 @@
       }
       clearTimeout(task.refreshTimer);
       task.refreshTimer = setTimeout(() => {
-        if (!task.cancelled) observePageBlocks(task);
+        if (!task.cancelled) void observePageBlocks(task);
       }, PAGE_REFRESH_MS);
     };
     task.observer = new MutationObserver(task.refresh);
@@ -3054,9 +4660,11 @@
       (entries) => {
         let hasNew = false;
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            task.pendingBlocks.add(entry.target);
-            task.intersectionObserver.unobserve(entry.target);
+          if (!entry.isIntersecting) continue;
+          const unit = task.elementToUnit.get(entry.target);
+          task.intersectionObserver.unobserve(entry.target);
+          if (unit) {
+            task.pendingUnits.add(unit);
             hasNew = true;
           }
         }
@@ -3066,8 +4674,35 @@
       },
       { rootMargin: "100% 0px 100% 0px" },
     );
-    if (!observePageBlocks(task)) toast("No new translatable blocks found");
+    task.boxObserver = new IntersectionObserver(
+      (entries) => {
+        let hasNew = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const units = task.boxToUnits.get(entry.target);
+          task.boxObserver.unobserve(entry.target);
+          if (units) {
+            for (const u of units) task.pendingUnits.add(u);
+            task.boxToUnits.delete(entry.target);
+            hasNew = true;
+          }
+        }
+        if (hasNew && !task.cancelled) {
+          task.schedule();
+        }
+      },
+      { rootMargin: "100% 0px 100% 0px" },
+    );
+
     pageTask = task;
+    mountPagePill(task);
+    if (task.smartContext && typeof getOrCreateWebPageSummary === "function") {
+      void getOrCreateWebPageSummary(settings, task.abortController?.signal).catch(() => {});
+    }
+    const observedCount = await observePageBlocks(task);
+    if (!observedCount && !task.cancelled) {
+      toast("No new translatable blocks found");
+    }
   }
 
   // Source: src/text/gestures.js
@@ -3078,19 +4713,17 @@
   let fourFinger = null;
   let lastSwipeCommitAt = 0;
 
-
-
   function hasNestedTextBlock(element) {
     const descendants = Array.from(element.children || []);
     while (descendants.length) {
       const child = descendants.pop();
-      if (child.matches(NON_TEXT_SELECTOR)) continue;
+      if (child.matches?.(NON_TEXT_SELECTOR)) continue;
       const style = getComputedStyle(child);
       if (style.display === "none" || style.visibility === "hidden") continue;
       if (sourceText(child).length < 2) continue;
       if (
-        child.matches(BLOCK_SELECTOR) ||
-        (style.display !== "contents" && !style.display.startsWith("inline"))
+        child.matches?.(BLOCK_SELECTOR) ||
+        (style.display !== "contents" && !isInlineDisplay(style.display))
       ) {
         return true;
       }
@@ -3106,9 +4739,98 @@
     return sourceText(element) === sourceText(tweet) ? tweet : null;
   }
 
-  function swipeElementFor(target) {
+  function singleProseChild(element) {
+    const tweet = singleTweetChild(element);
+    if (tweet) return tweet;
+    let cur = element;
+    const totalText = sourceText(element);
+    if (!totalText) return null;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const blocks = Array.from(cur.children || []).filter((child) => {
+        if (child.matches?.(NON_TEXT_SELECTOR)) return false;
+        const style = getComputedStyle(child);
+        if (style.display === "none" || style.visibility === "hidden") return false;
+        return sourceText(child).length >= 2;
+      });
+      if (blocks.length !== 1) break;
+      const only = blocks[0];
+      if (sourceText(only) !== totalText) break;
+      if (
+        only.matches?.(BLOCK_SELECTOR) ||
+        only.matches?.(POST_TEXT_SELECTOR) ||
+        isBlockBox(only)
+      ) {
+        if (!hasNestedTextBlock(only)) return only;
+        cur = only;
+        continue;
+      }
+      break;
+    }
+    return cur === element ? null : cur;
+  }
+
+  function swipeRunForTarget(container, target) {
+    let directChild = target;
+    while (directChild && directChild.parentElement !== container) {
+      directChild = directChild.parentElement;
+    }
+    if (!directChild) return null;
+    const childNodes = Array.from(container.childNodes || []);
+    const idx = childNodes.indexOf(directChild);
+    if (idx === -1) return null;
+
+    const isBlockNode = (node) =>
+      node &&
+      (node.nodeType === 1 || node.tagName) &&
+      !isMathAtom(node) &&
+      !ATOMIC_INLINE_TAGS.has(node.tagName) &&
+      (isBlockBox(node) || hasNestedTextBlock(node));
+
+    if (isBlockNode(directChild)) return null;
+    let start = idx;
+    while (start > 0 && !isBlockNode(childNodes[start - 1])) start -= 1;
+    let end = idx;
+    while (end + 1 < childNodes.length && !isBlockNode(childNodes[end + 1])) end += 1;
+    const runNodes = childNodes.slice(start, end + 1);
+    return buildRunUnit(runNodes, container, "");
+  }
+
+  function blockChildAtPoint(container, touch) {
+    if (!touch || !Number.isFinite(touch.clientY)) return null;
+    const x = touch.clientX;
+    const y = touch.clientY;
+    const candidates = [];
+    for (const child of container.children || []) {
+      if (child.matches?.(NON_TEXT_SELECTOR) && !child.matches?.(POST_TEXT_SELECTOR)) continue;
+      if (typeof child.getBoundingClientRect !== "function") continue;
+      const style = getComputedStyle(child);
+      if (style.display === "none" || style.visibility === "hidden") continue;
+      if (sourceText(child).length < 2) continue;
+      const rect = child.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) continue;
+      if (y >= rect.top - 6 && y <= rect.bottom + 6) {
+        const horizMatch = x >= rect.left - 8 && x <= rect.right + 8;
+        const dist = horizMatch
+          ? 0
+          : Math.min(Math.abs(x - rect.left), Math.abs(x - rect.right));
+        candidates.push({ child, horizMatch, dist, area: rect.width * rect.height });
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort(
+      (a, b) =>
+        Number(b.horizMatch) - Number(a.horizMatch) ||
+        a.dist - b.dist ||
+        a.area - b.area,
+    );
+    return candidates[0].child;
+  }
+
+  function swipeElementFor(target, touch = null) {
     const translation = target?.closest?.(`.${TRANSLATION_CLASS}`);
     if (translation) return translation;
+    const swapped = target?.closest?.(`[${SWAPPED_ATTR}]`);
+    if (swapped) return swapped;
     const post = target?.closest?.(POST_TEXT_SELECTOR);
     if (post) return post;
 
@@ -3119,15 +4841,31 @@
       element = element.parentElement || element.getRootNode?.().host
     ) {
       if (element === document.body || element === document.documentElement) break;
+      if (isSuiteUi(element)) return null;
       if (!sourceText(element)) continue;
       inline ||= element;
-      const display = getComputedStyle(element).display;
-      if (element.matches?.(TITLE_BLOCK_SELECTOR)) return element;
+      const display = String(getComputedStyle(element).display || "");
+      if (element.matches?.(TITLE_BLOCK_SELECTOR) && !hasNestedTextBlock(element)) {
+        return element;
+      }
       if (
         element.matches?.(BLOCK_SELECTOR) ||
-        (display !== "contents" && !display.startsWith("inline"))
+        isBlockBox(element) ||
+        (display !== "contents" && display && !isInlineDisplay(display))
       ) {
-        return hasNestedTextBlock(element) ? singleTweetChild(element) : element;
+        if (!hasNestedTextBlock(element)) return element;
+        const single = singleProseChild(element);
+        if (single) return single;
+        if (touch) {
+          const hit = blockChildAtPoint(element, touch);
+          if (hit && hit !== element) {
+            const deeper = swipeElementFor(hit, touch);
+            if (deeper) return deeper;
+          }
+          const runUnit = swipeRunForTarget(element, target);
+          if (runUnit) return runUnit;
+        }
+        return null;
       }
     }
     return inline && !hasNestedTextBlock(inline) ? inline : null;
@@ -3254,8 +4992,51 @@
     return false;
   }
 
+  function findDeepestAtPoint(root, x, y, depth = 0) {
+    if (!root || depth > 10) return root;
+    if (root.shadowRoot) {
+      const shadowHit =
+        typeof root.shadowRoot.elementFromPoint === "function"
+          ? root.shadowRoot.elementFromPoint(x, y)
+          : null;
+      if (shadowHit && shadowHit !== root) {
+        return findDeepestAtPoint(shadowHit, x, y, depth + 1);
+      }
+    }
+    const children = [
+      ...(root.shadowRoot?.children || []),
+      ...(root.children || []),
+    ];
+    for (const child of children) {
+      if (child.matches?.(NON_TEXT_SELECTOR) && !child.matches?.(POST_TEXT_SELECTOR)) continue;
+      if (typeof child.getBoundingClientRect !== "function") continue;
+      const style = getComputedStyle(child);
+      if (style.display === "none" || style.visibility === "hidden") continue;
+      if (style.display === "contents") {
+        if (sourceText(child)) {
+          const hit = findDeepestAtPoint(child, x, y, depth + 1);
+          if (hit !== child || sourceText(hit)) return hit;
+        }
+        continue;
+      }
+      const rect = child.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (
+        x >= rect.left - 4 &&
+        x <= rect.right + 4 &&
+        y >= rect.top - 4 &&
+        y <= rect.bottom + 4 &&
+        sourceText(child)
+      ) {
+        return findDeepestAtPoint(child, x, y, depth + 1);
+      }
+    }
+    return root;
+  }
+
   function resolveTargetElement(target, touch) {
     if (!target) return null;
+    let resolved = target;
     if (
       isOverlayCover(target) &&
       typeof document.elementsFromPoint === "function" &&
@@ -3270,9 +5051,32 @@
           !isOverlayCover(element) &&
           !isPageLevelContainer(element),
       );
-      if (underlying) return underlying;
+      if (underlying) resolved = underlying;
     }
-    return target;
+    if (
+      touch &&
+      Number.isFinite(touch.clientX) &&
+      Number.isFinite(touch.clientY) &&
+      !resolved.matches?.(POST_TEXT_SELECTOR)
+    ) {
+      return findDeepestAtPoint(resolved, touch.clientX, touch.clientY);
+    }
+    return resolved;
+  }
+
+  function isBlockedControl(target, post) {
+    const control = target?.closest?.(
+      "input, textarea, select, button, [role='button']",
+    );
+    if (!control) return false;
+    if (control.matches?.("input, textarea, select")) return true;
+    if (post && control.contains(post)) return false;
+    const text = sourceText(control);
+    return (
+      text.length < 48 &&
+      !/[.!?。！？\n]/.test(text) &&
+      !hasNestedTextBlock(control)
+    );
   }
 
   function movedTooFar(touches, starts) {
@@ -3287,13 +5091,14 @@
   }
 
   function restoreGestureIndicator(gesture) {
-    if (indicatorFor(gesture?.element)?.dataset.state !== "gesture") return;
+    const hostEl = gesture?.element?.element || gesture?.element;
+    if (indicatorFor(hostEl)?.dataset.state !== "gesture") return;
     if (pendingJobs.has(gesture.element)) {
-      showIndicator(gesture.element, "loading");
+      showIndicator(hostEl, "loading");
     } else if (gesture.indicatorState) {
-      showIndicator(gesture.element, gesture.indicatorState);
+      showIndicator(hostEl, gesture.indicatorState);
     } else {
-      removeIndicator(gesture.element, "gesture");
+      removeIndicator(hostEl, "gesture");
     }
   }
 
@@ -3336,38 +5141,40 @@
         ? event.target
         : event.target?.parentElement || null);
     const target = resolveTargetElement(rawTarget, touch);
-    const control = target?.closest("input, textarea, select, button");
-    const post = target?.closest(POST_TEXT_SELECTOR);
+    const post = target?.closest?.(POST_TEXT_SELECTOR);
     if (
       !target ||
       touch.clientX < SAFARI_EDGE_X ||
       target.isContentEditable ||
-      (control && !(post && control.contains(post))) ||
+      isBlockedControl(target, post) ||
       canConsumeRightSwipe(target)
     ) {
       clearSwipe();
       return;
     }
-    const element = swipeElementFor(target);
+    const element = swipeElementFor(target, touch);
     if (!element) {
       clearSwipe();
       return;
     }
-    const root = element.getRootNode();
-    if (root !== document) addStyles(root);
+    const hostEl = element.element || element;
+    const root = hostEl.getRootNode?.();
+    if (root && root !== document) addStyles(root);
     const now = Date.now();
-    const indicator = indicatorFor(element);
+    const indicator = indicatorFor(hostEl);
     swipe = {
       action: pendingJobs.has(element)
         ? "cancel"
-        : element.classList.contains(TRANSLATION_CLASS) ||
-          translationAfter(element)
+        : hostEl.classList?.contains(TRANSLATION_CLASS) ||
+            hostEl.hasAttribute?.(SWAPPED_ATTR) ||
+            (element.kind === "run" ? element.translationEl?.isConnected : translationAfter(hostEl))
           ? "remove"
           : indicator?.dataset.state === "error"
             ? "retry"
             : "translate",
       at: now,
       element,
+      hostEl,
       identifier: touch.identifier,
       indicatorState: indicator?.dataset.state || null,
       phase: "possible",
@@ -3404,7 +5211,7 @@
     const velocityX = recordSwipeSample(swipe, touch.clientX, now);
     swipe.ready = swipeShouldCommit(dx, velocityX, swipe.ready);
     showIndicator(
-      swipe.element,
+      swipe.hostEl || swipe.element,
       "gesture",
       swipe.ready ? 1 : dx / SWIPE_MIN_X,
       swipe.action,
@@ -3488,6 +5295,11 @@
       li.${TRANSLATION_CLASS} {
         display: block !important;
         list-style: none !important;
+      }
+      .${TRANSLATION_CLASS}[data-inline-run="inline"] {
+        display: inline !important;
+        margin-block-start: 0 !important;
+        margin-inline-start: 0.5em !important;
       }
       .${INDICATOR_CLASS} {
         --touch-translate-progress: 0deg;
@@ -3638,6 +5450,75 @@
           linear-gradient(-45deg, transparent 42%, currentColor 42% 58%, transparent 58%) !important;
         transform: translate(-50%, -50%) !important;
       }
+      .${PILL_CLASS} {
+        position: fixed !important;
+        z-index: 2147483646 !important;
+        right: max(12px, env(safe-area-inset-right, 0px)) !important;
+        bottom: max(16px, calc(env(safe-area-inset-bottom, 0px) + 12px)) !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 6px !important;
+        padding: 5px 6px 5px 12px !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
+        border-radius: 999px !important;
+        box-sizing: border-box !important;
+        background: rgba(22, 22, 24, 0.86) !important;
+        color: #fff !important;
+        font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, sans-serif !important;
+        letter-spacing: 0 !important;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28) !important;
+        -webkit-backdrop-filter: blur(14px) saturate(180%) !important;
+        backdrop-filter: blur(14px) saturate(180%) !important;
+        pointer-events: auto !important;
+      }
+      .${PILL_CLASS} > span {
+        white-space: nowrap !important;
+        color: rgba(255, 255, 255, 0.86) !important;
+      }
+      .${PILL_CLASS} > button {
+        -webkit-appearance: none !important;
+        appearance: none !important;
+        min-width: 34px !important;
+        min-height: 34px !important;
+        margin: 0 !important;
+        padding: 0 10px !important;
+        border: 1px solid rgba(255, 255, 255, 0.2) !important;
+        border-radius: 999px !important;
+        background: rgba(255, 255, 255, 0.12) !important;
+        color: #fff !important;
+        font: 600 12px/1 -apple-system, BlinkMacSystemFont, sans-serif !important;
+        cursor: pointer !important;
+        touch-action: manipulation !important;
+      }
+      .${PILL_CLASS} > button[aria-pressed="true"] {
+        border-color: #0a84ff !important;
+        background: #0a84ff !important;
+        color: #fff !important;
+      }
+      .${PILL_CLASS} > button[data-action="stop"] {
+        min-width: 34px !important;
+        padding: 0 !important;
+      }
+      html[data-touch-translate-pill-active="true"] .${TOAST_CLASS} {
+        bottom: max(70px, calc(env(safe-area-inset-bottom, 0px) + 66px)) !important;
+      }
+      .${SETTINGS_DIALOG_CLASS} label[data-checkbox="true"] {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: space-between !important;
+        min-height: 44px !important;
+        gap: 12px !important;
+      }
+      .${SETTINGS_DIALOG_CLASS} input[type="checkbox"] {
+        -webkit-appearance: checkbox !important;
+        appearance: checkbox !important;
+        width: 22px !important;
+        height: 22px !important;
+        min-height: 22px !important;
+        padding: 0 !important;
+        flex: 0 0 auto !important;
+        accent-color: #2878d0 !important;
+      }
       @keyframes touch-translate-breathe {
         from { opacity: 0.44; transform: scale(0.7); }
         to { opacity: 0.9; transform: scale(1.15); }
@@ -3660,6 +5541,13 @@
           transition: none !important;
         }
       }
+      @media (prefers-reduced-transparency: reduce) {
+        .${PILL_CLASS} {
+          background: rgb(22, 22, 24) !important;
+          -webkit-backdrop-filter: none !important;
+          backdrop-filter: none !important;
+        }
+      }
       @media (prefers-contrast: more) {
         .${TRANSLATION_CLASS},
         .${INDICATOR_CLASS} {
@@ -3678,6 +5566,42 @@
 
   function retryTranslations(elements) {
     translateElements(elements).catch(reportError);
+  }
+
+  function extraSettingsFields(field, inputs) {
+    const prefs = loadTextPreferences();
+    const modeLabel = field("Translation mode", "translationMode", "select", "", false);
+    for (const [value, text] of [
+      ["bilingual", "Bilingual (below original)"],
+      ["translationOnly", "Translation only (replace in place)"],
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      inputs.translationMode.append(option);
+    }
+    inputs.translationMode.value = prefs.mode;
+
+    const smartLabel = field("AI Smart Context (page summary)", "smartContext", "checkbox", "", false);
+    smartLabel.dataset.checkbox = "true";
+    inputs.smartContext.checked = prefs.smartContext;
+    return [modeLabel, smartLabel];
+  }
+
+  function saveExtraSettings(data, inputs) {
+    const mode =
+      data.get("translationMode") === "translationOnly"
+        ? "translationOnly"
+        : "bilingual";
+    const smartContext = Boolean(inputs.smartContext?.checked);
+    saveTextPreferences({ mode, smartContext });
+    if (pageTask) {
+      const modeChanged = pageTask.mode !== mode;
+      pageTask.mode = mode;
+      pageTask.smartContext = smartContext;
+      if (modeChanged) switchTaskDisplayMode(pageTask, mode);
+      updatePagePill(pageTask);
+    }
   }
 
   // Test interface
@@ -3702,14 +5626,33 @@
       errorMessageFor,
       groupRecords,
       hashCacheKey,
+      contextHashFor,
       canConsumeRightSwipe,
       indicatorFor,
       insertTranslation,
+      applyTranslationOnly,
+      restoreTranslationOnly,
       isChineseText,
       isPrivateOrLocalHost,
       isRenderedTextNode,
       isSafeHref,
       isTranslatablePageBlock,
+      isUsefulPageBlock,
+      isWalkBlockedElement,
+      usesIconFont,
+      collectPageUnitsChunked,
+      extractVirtualParagraphUnits,
+      materializeVirtualParagraphSplits,
+      restoreVirtualSplits,
+      extractWebPageContext,
+      getOrCreateWebPageSummary,
+      splitOversizedText,
+      loadTextPreferences,
+      saveTextPreferences,
+      startPageTranslation,
+      stopPageTranslation,
+      switchTaskDisplayMode,
+      getPageTask: () => pageTask,
       shouldSplitBatch,
       thinkingUnsupported,
       makeBatches,
@@ -3738,7 +5681,6 @@
     });
     return;
   }
-
 
   // Initialization
 

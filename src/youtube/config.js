@@ -1,33 +1,38 @@
   const SCRIPT_NAME = "Touch YouTube Translate";
   const SCRIPT_PREFIX = "touch-youtube-translate";
   const CACHE_KEY = "youtube-cache-v1";
-  const CACHE_LIMIT = 200;
+  const CACHE_LIMIT = 400;
+  const SUMMARY_CACHE_KEY = "youtube-summary-v1";
+  const SUMMARY_CACHE_LIMIT = 30;
   const PREFERENCES_KEY = "youtube-preferences-v1";
   const ERROR_DIALOG_CLASS = `${SCRIPT_PREFIX}__error`;
   const SETTINGS_DIALOG_CLASS = `${SCRIPT_PREFIX}__settings`;
   const TOAST_CLASS = `${SCRIPT_PREFIX}__toast`;
-  const EXPECTED_FORMAT = '{"groups":[{"from":0,"to":1,"translation":"..."}]}';
-  const BRIDGE_CHANNEL = "touch-youtube-translate-v1";
+  const EXPECTED_FORMAT = '{"translations":["..."]}';
+  const BRIDGE_CHANNEL = "touch-youtube-translate-v2";
   const CAPTION_MAX_BYTES = 10 * 1024 * 1024;
   const CAPTION_MAX_FRAGMENTS = 50000;
-  const SUBTITLE_MAX_CHARS = 180;
-  const SUBTITLE_MAX_MS = 8000;
-  const SUBTITLE_PAUSE_MS = 1000;
-  const SUBTITLE_HARD_MAX_CHARS = 280;
-  const SUBTITLE_HARD_MAX_MS = 12000;
-  const SUBTITLE_HARD_PAUSE_MS = 2000;
-  const SUBTITLE_CLAUSE_MS = 3000;
-  const SUBTITLE_CLAUSE_CHARS = 60;
-  const SUBTITLE_CLAUSE_PAUSE_MS = 400;
-  const SUBTITLE_BATCH_MS = 30000;
-  const SUBTITLE_BATCH_CHARS = 6000;
-  const SUBTITLE_BATCH_FRAGMENTS = 90;
-  const SUBTITLE_FIRST_BATCH_MS = 12000;
-  const SUBTITLE_FIRST_BATCH_CHARS = 2000;
-  const SUBTITLE_LOOKAHEAD_MS = 60000;
+  const MAX_CUE_WORDS = 15;
+  const MAX_CUE_CHARS_CJK = 30;
+  const TARGET_MIN_WORDS = 11;
+  const TARGET_MAX_WORDS = 20;
+  const TARGET_MIN_CJK = 15;
+  const TARGET_MAX_CJK = 25;
+  const PAUSE_TIMEOUT_MS = 1000;
+  const MIN_STANDALONE_CUE_MS = 1000;
+  const SEGMENT_LOOKAHEAD_MS = 60000;
+  const SEGMENT_MIN_WINDOW_MS = 35000;
+  const SEGMENT_MAX_FRAGMENTS = 140;
+  const TRANSLATE_LOOKAHEAD_MS = 30000;
+  const FIRST_TRANSLATE_BATCH = 3;
+  const TRANSLATE_BATCH_SIZE = 6;
+  const TRANSLATE_BATCH_CHARS = 2400;
+  const SEEK_SETTLE_MS = 200;
+  const VIDEO_SUMMARY_MAX_CHARS = 16000;
   const SUBTITLE_DISMISS_MS = 4000;
   const SUBTITLE_RETRY_BASE_MS = 2000;
-  const YOUTUBE_BOTTOM_CONTROLS_SELECTOR = ".ytp-chrome-bottom, .ytp-progress-bar-container";
+  const YOUTUBE_BOTTOM_CONTROLS_SELECTOR =
+    ".ytp-chrome-bottom, .ytp-progress-bar-container, .player-controls-bottom, ytm-reel-player-overlay-renderer .reel-player-overlay-main-content";
   let subtitleSession = null;
   let subtitleView = null;
   let subtitleIntent = 0;
@@ -39,6 +44,7 @@
     return {
       enabled: saved?.enabled !== false,
       smart: saved?.smart !== false,
+      smartContext: saved?.smartContext === true,
       forceAi: saved?.forceAi === true,
       translationOnly: saved?.translationOnly === true,
       fontSize: Math.max(14, Math.min(36, Number(saved?.fontSize) || 22)),

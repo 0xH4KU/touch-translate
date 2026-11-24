@@ -27,7 +27,7 @@ function makeEl(tagName, opts = {}) {
     children: [],
     childNodes: [],
     ...(opts.textNodes ? { textNodes: opts.textNodes } : {}),
-    innerText: opts.innerText ?? "",
+    innerText: opts.innerText ?? opts.textContent ?? "",
     textContent: opts.textContent ?? opts.innerText ?? "",
     style: { cssText: attrs.get("style") || "", setProperty() {}, removeProperty() {} },
     classList: { add: (c) => classes.add(c), contains: (c) => classes.has(c) },
@@ -348,6 +348,101 @@ try {
   document.scrollingElement = documentElement;
   Object.assign(documentElement, { overflowX: "auto", clientWidth: 320, scrollWidth: 640, scrollLeft: 80 });
   assert.equal(api.canConsumeRightSwipe(makeEl("p", { parentElement: documentElement })), false);
+
+  // 6. Read-Frog upgrades: icon-font guard, linked headlines, mixed inline+block walker, oversized splitting, translationOnly swap, and opt-in Smart Context.
+  assert.equal(api.usesIconFont('"Material Symbols Outlined", sans-serif'), true);
+  assert.equal(api.usesIconFont('Inter, "Material Icons"'), false);
+
+  const linkHeadline = makeEl("div", { innerText: "How Cloudflare Workers route global edge traffic efficiently" });
+  const headlineAnchor = makeEl("a", { display: "inline", attrs: { href: "https://example.com/cf" }, innerText: "How Cloudflare Workers route global edge traffic efficiently" });
+  headlineAnchor.textNodes = [{ nodeValue: "How Cloudflare Workers route global edge traffic efficiently", parentElement: headlineAnchor }];
+  linkHeadline.append(headlineAnchor);
+  assert.equal(api.isUsefulPageBlock(linkHeadline, "How Cloudflare Workers route global edge traffic efficiently", "zh-TW"), true);
+
+  const shortLink = makeEl("div", { innerText: "Sign in" });
+  const shortAnchor = makeEl("a", { display: "inline", attrs: { href: "https://example.com/login" }, innerText: "Sign in" });
+  shortAnchor.textNodes = [{ nodeValue: "Sign in", parentElement: shortAnchor }];
+  shortLink.append(shortAnchor);
+  assert.equal(api.isUsefulPageBlock(shortLink, "Sign in", "zh-TW"), false);
+
+  // Mixed container with direct text + nested block + icon glyph + small UI button + long accordion button
+  const mixedRoot = makeEl("div");
+  const mixedCard = makeEl("div", { parentElement: mixedRoot });
+  const directLead = { nodeType: 3, nodeValue: "Lead-in sentence before nested block.", parentElement: mixedCard, isConnected: true };
+  const nestedDiv = makeEl("div", { display: "block", parentElement: mixedCard, innerText: "Nested card paragraph text." });
+  nestedDiv.childNodes = [{ nodeType: 3, nodeValue: "Nested card paragraph text.", parentElement: nestedDiv }];
+  nestedDiv.textNodes = nestedDiv.childNodes;
+  const iconSpan = makeEl("span", { display: "inline", parentElement: mixedCard, textContent: "home" });
+  iconSpan.fontFamily = "Material Symbols Outlined";
+  const smallUiBtn = makeEl("button", { display: "inline-block", parentElement: mixedCard, textContent: "Follow" });
+  const accordionBtn = makeEl("button", { display: "block", parentElement: mixedRoot, textContent: "Can you explain why this long accordion question translates properly?" });
+  accordionBtn.childNodes = [{ nodeType: 3, nodeValue: accordionBtn.textContent, parentElement: accordionBtn }];
+  accordionBtn.textNodes = accordionBtn.childNodes;
+  mixedCard.childNodes = [directLead, nestedDiv, iconSpan, smallUiBtn];
+  mixedCard.children = [nestedDiv, iconSpan, smallUiBtn];
+  mixedRoot.childNodes = [mixedCard, accordionBtn];
+  mixedRoot.children = [mixedCard, accordionBtn];
+
+  const prevGetComputedStyle = context.getComputedStyle;
+  context.getComputedStyle = (el) => ({
+    ...prevGetComputedStyle(el),
+    fontFamily: el.fontFamily || "system-ui",
+    position: el.position || "static",
+    backgroundColor: el.backgroundColor || "transparent",
+    backgroundImage: el.backgroundImage || "none",
+    backdropFilter: el.backdropFilter || "none",
+    flexDirection: el.flexDirection || "",
+    gridTemplateColumns: el.gridTemplateColumns || "",
+  });
+  const walkedUnits = await api.collectPageUnitsChunked(mixedRoot, { pageMode: true, targetLanguage: "zh-TW" });
+  const walkedTexts = walkedUnits.map((u) => (u.kind === "run" ? u.text : api.sourceText(u.element)));
+  assert.ok(walkedTexts.includes("Lead-in sentence before nested block."), "Direct inline text in mixed container must be collected");
+  assert.ok(walkedTexts.includes("Nested card paragraph text."), "Nested block in mixed container must be collected");
+  assert.ok(walkedTexts.includes("Can you explain why this long accordion question translates properly?"), "Long prose button must be collected");
+  assert.ok(!walkedTexts.includes("Follow"), "Small UI button must be skipped");
+  assert.ok(!walkedTexts.includes("home"), "Icon-font ligatures must be skipped");
+
+  // Long single paragraph splits safely instead of failing
+  const longPara = Array.from({ length: 160 }, (_, i) => `Sentence number ${i} explains important technical architecture details.`).join(" ");
+  assert.ok(longPara.length > 6000);
+  const splitChunks = api.splitOversizedText(longPara, 6000);
+  assert.ok(splitChunks.length >= 2 && splitChunks.every((c) => c.length <= 6000));
+
+  // Translation-Only in-place swap & restore
+  const swapPara = makeEl("p", { parentElement: body });
+  swapPara.textNodes = [{ nodeValue: "Original English text.", parentElement: swapPara }];
+  const swapSet = new Set();
+  api.applyTranslationOnly({ kind: "element", element: swapPara }, { translation: "原本的英文文字。" }, swapSet);
+  assert.equal(swapPara.textNodes[0].nodeValue, "原本的英文文字。");
+  assert.equal(swapPara.getAttribute("data-touch-translate-swapped"), "");
+  assert.equal(api.restoreTranslationOnly(swapPara), true);
+  assert.equal(swapPara.textNodes[0].nodeValue, "Original English text.");
+  assert.equal(swapPara.getAttribute("data-touch-translate-swapped"), null);
+
+  // Smart Context defaults OFF and respects privacy boundary
+  assert.equal(api.loadTextPreferences().smartContext, false);
+  assert.equal(api.loadTextPreferences().mode, "bilingual");
+  document.title = "Confidential Page Title";
+  const noCtxReq = api.requestTranslations(["Hello world"], reqSettings, { smartContext: false });
+  assert.ok(!JSON.parse(transport.options.data).messages[0].content.includes("Confidential Page Title"));
+  noCtxReq.abort();
+  await assert.rejects(noCtxReq.promise, { name: "AbortError" });
+
+  const ctxReq = api.requestTranslations(["Hello world"], reqSettings, {
+    smartContext: true,
+    title: "Rust Ownership Guide",
+    summary: "Explains borrowing and lifetimes in Rust.",
+  });
+  const ctxSys = JSON.parse(transport.options.data).messages[0].content;
+  assert.ok(ctxSys.includes("Rust Ownership Guide") && ctxSys.includes("Explains borrowing and lifetimes in Rust."));
+  ctxReq.abort();
+  await assert.rejects(ctxReq.promise, { name: "AbortError" });
+
+  // Prose inside clickable <button> is swipeable
+  const proseBtn = makeEl("button", { innerText: "This mobile comment inside a button is long enough to swipe." });
+  const swipeRes = api.swipeElementFor(proseBtn);
+  assert.equal(swipeRes, proseBtn);
+  context.getComputedStyle = prevGetComputedStyle;
 } finally {
   document.createElement = origCreateElement;
   context.getComputedStyle = origGetComputedStyle;

@@ -2,10 +2,10 @@
   function youtubeCaptionBridge(channel, maxBytes, root = window) {
     const doc = root.document || document;
     const ready = () => {
-      doc.documentElement?.setAttribute?.("data-touch-youtube-bridge", "dom-v2");
+      doc.documentElement?.setAttribute?.("data-touch-youtube-bridge", "dom-v3");
       doc.dispatchEvent(new CustomEvent(`${channel}:ready`));
     };
-    if (root.__touchYoutubeCaptionBridge === "dom-v2") { ready(); return; }
+    if (root.__touchYoutubeCaptionBridge === "dom-v3") { ready(); return; }
     const observed = new Map();
     const loads = new Map();
     const originalFetch = root.fetch.bind(root);
@@ -16,7 +16,8 @@
     function captionUrl(value) {
       try {
         const url = new URL(value, location.href);
-        return url.protocol === "https:" && url.hostname === "www.youtube.com" &&
+        return url.protocol === "https:" &&
+          /^(?:www|m)\.youtube\.com$/i.test(url.hostname) &&
           !url.username && !url.password && url.pathname === "/api/timedtext" &&
           /^[\w-]{11}$/.test(url.searchParams.get("v") || "") ? url : null;
       } catch { return null; }
@@ -30,7 +31,7 @@
       const body = text.length <= maxBytes && text.trim().startsWith("{") ? text : "";
       observed.delete(key);
       observed.set(key, { url: url.href, body: body || prior?.body || "", at: Date.now() });
-      while (observed.size > 6) observed.delete(observed.keys().next().value);
+      while (observed.size > 8) observed.delete(observed.keys().next().value);
     }
     for (const resource of root.performance?.getEntriesByType?.("resource") || []) remember(resource.name);
     const observeFetch = function (...args) {
@@ -57,12 +58,43 @@
     // Read-only hooks must not prevent the bridge from answering player requests.
     try { root.fetch = observeFetch; } catch {}
     try { root.XMLHttpRequest.prototype.open = observeOpen; } catch {}
-    function player() {
-      return doc.querySelector("#movie_player") || doc.querySelector(".html5-video-player");
+    function playerVideoId(node) {
+      try {
+        return node?.getPlayerResponse?.()?.videoDetails?.videoId || node?.getVideoData?.()?.video_id || null;
+      } catch {
+        return null;
+      }
     }
-    function snapshot() {
-      const current = player();
-      const response = current?.getPlayerResponse?.() || root.ytInitialPlayerResponse;
+    function player(expectedVideoId = "") {
+      const candidates = [
+        doc.querySelector("#shorts-player"),
+        doc.querySelector("#reel-overlay-container .html5-video-player"),
+        ...(doc.querySelectorAll?.("ytd-reel-video-renderer[is-active] .html5-video-player") || []),
+        doc.querySelector("#movie_player"),
+        ...(doc.querySelectorAll?.(".html5-video-player") || []),
+      ].filter(Boolean);
+      if (expectedVideoId) {
+        const matched = candidates.find((candidate) => playerVideoId(candidate) === expectedVideoId);
+        if (matched) return matched;
+      }
+      return candidates.find((candidate) =>
+        candidate.classList?.contains?.("playing-mode") || candidate.classList?.contains?.("paused-mode"),
+      ) || candidates[0] || null;
+    }
+    function playerResponseFor(current, expectedVideoId = "") {
+      const fromPlayer = current?.getPlayerResponse?.();
+      if (fromPlayer?.videoDetails?.videoId) {
+        if (!expectedVideoId || fromPlayer.videoDetails.videoId === expectedVideoId) return fromPlayer;
+      }
+      const initial = root.ytInitialPlayerResponse;
+      if (initial?.videoDetails?.videoId) {
+        if (!expectedVideoId || initial.videoDetails.videoId === expectedVideoId) return initial;
+      }
+      return fromPlayer || (!expectedVideoId ? initial : null) || null;
+    }
+    function snapshot(expectedVideoId = "") {
+      const current = player(expectedVideoId);
+      const response = playerResponseFor(current, expectedVideoId);
       const videoId = response?.videoDetails?.videoId;
       const renderer = response?.captions?.playerCaptionsTracklistRenderer;
       const selected = current?.getOption?.("captions", "track");
@@ -71,7 +103,9 @@
         vssId: track.vssId || "", name: track.name?.simpleText || track.name?.runs?.map((run) => run.text).join("") || track.languageCode,
       }));
       return {
-        videoId, live: !!response?.videoDetails?.isLive || !!response?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow,
+        videoId,
+        title: response?.videoDetails?.title || "",
+        live: !!response?.videoDetails?.isLive || !!response?.videoDetails?.isLiveContent || !!response?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow,
         selected: selected ? { languageCode: selected.languageCode, kind: selected.kind || "", vssId: selected.vssId || "" } : null,
         tracks,
         defaultIndex: renderer?.audioTracks?.[renderer.defaultAudioTrackIndex || 0]?.defaultCaptionTrackIndex,
@@ -84,17 +118,22 @@
         },
       };
     }
+    function ccButtonFor(current) {
+      return current?.querySelector?.(".ytp-subtitles-button") ||
+        doc.querySelector?.("button.ytm-closed-caption-button, ytm-closed-caption-button button, .ytp-subtitles-button") ||
+        null;
+    }
     function captionsActive(current = player()) {
-      const button = current?.querySelector?.(".ytp-subtitles-button");
-      if (button?.hasAttribute("aria-pressed")) return button.getAttribute("aria-pressed") === "true";
+      const button = ccButtonFor(current);
+      if (button?.hasAttribute?.("aria-pressed")) return button.getAttribute("aria-pressed") === "true";
       return Boolean(current?.getOption?.("captions", "track")?.languageCode);
     }
     function toggleCaptions(turnOn, videoId) {
-      const current = player();
-      const response = current?.getPlayerResponse?.() || root.ytInitialPlayerResponse;
+      const current = player(videoId);
+      const response = playerResponseFor(current, videoId);
       if (!current || response?.videoDetails?.videoId !== videoId) return;
       if (captionsActive(current) === turnOn) return;
-      const button = current.querySelector?.(".ytp-subtitles-button");
+      const button = ccButtonFor(current);
       if (typeof current.toggleSubtitles === "function") current.toggleSubtitles();
       else if (button) button.click();
       else if (turnOn) current.loadModule?.("captions");
@@ -110,16 +149,20 @@
         detail: JSON.stringify({ channel, id: message.id, reply: true, data, error }),
       }));
       try {
-        if (message.action === "snapshot") reply(snapshot());
+        if (message.action === "snapshot") reply(snapshot(message.videoId || ""));
         else if (message.action === "enable") {
-          const wasOff = !captionsActive();
+          const current = player(message.videoId);
+          const wasOff = !captionsActive(current);
           toggleCaptions(true, message.videoId);
           if (wasOff) enabledByUs = { videoId: message.videoId, languageCode: message.languageCode, kind: message.kind || "" };
           reply(null);
         } else if (message.action === "restore") {
           if (enabledByUs?.videoId === message.videoId) {
-            const current = snapshot().selected;
-            if (!current || current.languageCode === enabledByUs.languageCode && current.kind === enabledByUs.kind) toggleCaptions(false, message.videoId);
+            const currentSnap = snapshot(message.videoId);
+            const currentTrack = currentSnap.selected;
+            if (!currentTrack || currentTrack.languageCode === enabledByUs.languageCode && currentTrack.kind === enabledByUs.kind) {
+              toggleCaptions(false, message.videoId);
+            }
             enabledByUs = null;
           }
           reply(null);
@@ -127,7 +170,10 @@
           loads.get(message.loadId)?.abort();
         } else if (message.action === "load") {
           const url = captionUrl(message.url);
-          if (!url || url.searchParams.get("v") !== snapshot().videoId || url.searchParams.has("tlang")) throw new Error("Invalid caption request.");
+          const reqVideoId = url?.searchParams.get("v") || "";
+          if (!url || reqVideoId !== snapshot(reqVideoId).videoId || url.searchParams.has("tlang")) {
+            throw new Error("Invalid caption request.");
+          }
           const cached = observed.get(trackKey(url));
           if (cached?.body && Date.now() - cached.at < 300000) { reply(cached.body); return; }
           const controller = new AbortController();
@@ -143,12 +189,12 @@
         }
       } catch (error) { reply(null, error?.name === "AbortError" ? "Caption request cancelled." : error?.message || "Could not read YouTube captions."); }
     });
-    root.__touchYoutubeCaptionBridge = "dom-v2";
+    root.__touchYoutubeCaptionBridge = "dom-v3";
     ready();
   }
 
   function installCaptionBridge() {
-    const installed = () => document.documentElement?.getAttribute?.("data-touch-youtube-bridge") === "dom-v2";
+    const installed = () => document.documentElement?.getAttribute?.("data-touch-youtube-bridge") === "dom-v3";
     if (installed()) return;
     const target = document.head || document.documentElement;
     const nonce = document.querySelector?.("script[nonce]")?.nonce;
@@ -212,7 +258,7 @@
         finish(message.error ? new Error(String(message.error).slice(0, 300)) : null, message.data);
       };
       const send = () => {
-        if (sent || settled || document.documentElement?.getAttribute?.("data-touch-youtube-bridge") !== "dom-v2") return;
+        if (sent || settled || document.documentElement?.getAttribute?.("data-touch-youtube-bridge") !== "dom-v3") return;
         sent = true;
         Promise.resolve().then(() => {
           if (!settled) dispatch({ ...data, id, action });

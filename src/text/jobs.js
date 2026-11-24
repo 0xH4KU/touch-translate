@@ -2,6 +2,29 @@
   const swipeBatch = new Map();
   let swipeBatchTimer;
 
+  function unitHostElement(unitOrElement) {
+    return unitOrElement?.element || unitOrElement;
+  }
+
+  function unitKeyFor(unitOrElement) {
+    if (unitOrElement?.kind === "run" || unitOrElement?.kind === "virtual") {
+      return unitOrElement;
+    }
+    return unitOrElement?.element || unitOrElement;
+  }
+
+  function unitHasTranslation(unit) {
+    if (!unit) return false;
+    if (unit.kind === "run" || unit.kind === "virtual") {
+      return Boolean(
+        unit.translationEl?.isConnected ||
+          (typeof swappedStates !== "undefined" && swappedStates.has(unit)),
+      );
+    }
+    const el = unitHostElement(unit);
+    return Boolean(typeof translationAfter === "function" && translationAfter(el));
+  }
+
   function trackJob(job, task) {
     job.task = task;
     task.jobs.add(job);
@@ -17,34 +40,39 @@
     if (abortWhenUnused && !request.jobs.size) request.abort();
   }
 
-  function beginJob(element, committed = false) {
-    const existing = pendingJobs.get(element);
+  function beginJob(unitOrElement, committed = false) {
+    const key = unitKeyFor(unitOrElement);
+    const hostEl = unitHostElement(unitOrElement);
+    const existing = pendingJobs.get(key);
     if (existing) return existing;
     const job = {
-      ariaBusy: element.getAttribute("aria-busy"),
+      ariaBusy: hostEl.getAttribute("aria-busy"),
       cancelled: false,
-      element,
+      element: hostEl,
+      key,
+      unit: unitOrElement?.kind ? unitOrElement : { kind: "element", element: hostEl },
       indicatorTimer: undefined,
       request: undefined,
       task: undefined,
     };
-    pendingJobs.set(element, job);
-    element.setAttribute("aria-busy", "true");
+    pendingJobs.set(key, job);
+    hostEl.setAttribute("aria-busy", "true");
     if (committed) {
-      showIndicator(element, "committed");
+      showIndicator(hostEl, "committed");
       job.indicatorTimer = setTimeout(() => {
-        if (pendingJobs.get(element) === job) showIndicator(element, "loading");
+        if (pendingJobs.get(key) === job) showIndicator(hostEl, "loading");
       }, COMMIT_HOLD_MS);
     } else {
-      showIndicator(element, "loading");
+      showIndicator(hostEl, "loading");
     }
     return job;
   }
 
   function settleJob(job, state = "done") {
-    if (pendingJobs.get(job.element) !== job) return;
+    const key = job.key || job.element;
+    if (pendingJobs.get(key) !== job) return;
     clearTimeout(job.indicatorTimer);
-    pendingJobs.delete(job.element);
+    pendingJobs.delete(key);
     detachJob(job);
     restoreAriaBusy(job);
     if (state === "error") {
@@ -54,21 +82,59 @@
     }
   }
 
-  function cancelJob(element) {
-    const job = pendingJobs.get(element);
+  function cancelJob(unitOrElement) {
+    const key = unitKeyFor(unitOrElement);
+    const job = pendingJobs.get(key);
     if (!job) return false;
     job.cancelled = true;
     clearTimeout(job.indicatorTimer);
-    pendingJobs.delete(element);
-    swipeBatch.delete(element);
+    pendingJobs.delete(key);
+    swipeBatch.delete(key);
     detachJob(job, true);
     restoreAriaBusy(job);
-    removeIndicator(element);
+    removeIndicator(job.element);
     if (!swipeBatch.size && swipeBatchTimer) {
       clearTimeout(swipeBatchTimer);
       swipeBatchTimer = undefined;
     }
     return true;
+  }
+
+  function applyResolvedUnit(unit, result, mode, task) {
+    if (mode === "translationOnly" && typeof applyTranslationOnly === "function") {
+      applyTranslationOnly(unit, result, task?.swapped);
+    } else if (
+      (unit.kind === "run" || unit.kind === "virtual") &&
+      typeof insertRunTranslation === "function"
+    ) {
+      insertRunTranslation(unit, result, task?.translations);
+    } else {
+      insertTranslation(unit.element, result, task?.translations);
+    }
+    if (task?.results) {
+      task.results.set(unitKeyFor(unit), { unit, result });
+    }
+  }
+
+  function switchTaskDisplayMode(task, nextMode) {
+    if (!task?.results) return;
+    for (const entry of task.results.values()) {
+      const { unit, result } = entry;
+      if (!unit?.element?.isConnected) continue;
+      if (typeof restoreTranslationOnly === "function") {
+        restoreTranslationOnly(unitKeyFor(unit));
+      }
+      if (unit.kind === "run" || unit.kind === "virtual") {
+        if (unit.translationEl?.isConnected) unit.translationEl.remove();
+        unit.translationEl = null;
+      } else {
+        const existing = translationAfter(unit.element);
+        if (existing && existing !== unit.element && existing.isConnected) {
+          existing.remove();
+        }
+      }
+      applyResolvedUnit(unit, result, nextMode, task);
+    }
   }
 
   async function translateElements(
@@ -83,37 +149,104 @@
       return;
     }
 
+    const prefs =
+      typeof loadTextPreferences === "function"
+        ? loadTextPreferences()
+        : { mode: "bilingual", smartContext: false };
+    const activeMode = currentTask.mode || prefs.mode;
+    const useSmartContext =
+      currentTask.smartContext !== undefined
+        ? currentTask.smartContext
+        : prefs.smartContext;
+
+    let smartContext = null;
+    if (useSmartContext && typeof getOrCreateWebPageSummary === "function") {
+      try {
+        smartContext = await getOrCreateWebPageSummary(
+          settings,
+          currentTask.abortController?.signal,
+        );
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          [...currentTask.jobs].forEach((job) => settleJob(job));
+          return;
+        }
+      }
+    }
+    if (currentTask.cancelled) {
+      [...currentTask.jobs].forEach((job) => settleJob(job));
+      return;
+    }
+    const requestContext = smartContext
+      ? { ...smartContext, smartContext: true, allowSentinel: Boolean(currentTask.autoPage) }
+      : currentTask.autoPage
+        ? { smartContext: false, allowSentinel: true }
+        : null;
+    const contextKey =
+      typeof contextHashFor === "function" ? contextHashFor(requestContext) : "";
+
+    const expandedUnits = [];
+    for (const item of elements) {
+      if (item?.kind) {
+        expandedUnits.push(item);
+        continue;
+      }
+      const textLen = (sourceText(item) || "").length;
+      if (
+        item &&
+        !item.matches?.(POST_TEXT_SELECTOR) &&
+        typeof extractVirtualParagraphUnits === "function" &&
+        typeof materializeVirtualParagraphSplits === "function" &&
+        textLen >= 240 &&
+        extractVirtualParagraphUnits(item)
+      ) {
+        const split = materializeVirtualParagraphSplits(item);
+        if (split?.units?.length >= 2) {
+          currentTask.virtualElements?.add(item);
+          const claimed = claimedJobs.get(item);
+          if (claimed) settleJob(claimed);
+          expandedUnits.push(...split.units);
+          continue;
+        }
+      }
+      expandedUnits.push({ kind: "element", element: item });
+    }
+
     let cache = loadCache();
     const records = [];
+    const chunkedAssemblies = new Map();
     const oversized = [];
     let completed = 0;
-    for (const element of elements) {
-      const claimedJob = claimedJobs.get(element);
-      if (!element?.isConnected || translationAfter(element)) {
+
+    for (const unit of expandedUnits) {
+      const element = unitHostElement(unit);
+      const keyObj = unitKeyFor(unit);
+      const claimedJob = claimedJobs.get(keyObj) || claimedJobs.get(element);
+      if (!element?.isConnected || unitHasTranslation(unit)) {
         if (claimedJob) settleJob(claimedJob);
         continue;
       }
-      const currentJob = pendingJobs.get(element);
+      const currentJob = pendingJobs.get(keyObj);
       if (currentJob && currentJob !== claimedJob) continue;
-      const text = sourceText(element);
-      if (text.length < 2) {
+      const text = sourceText(unit.kind === "element" ? element : unit);
+      if (!text || text.length < 2) {
         if (claimedJob) settleJob(claimedJob);
         continue;
       }
-      const key = hashCacheKey(text, settings);
+      const key = hashCacheKey(text, settings, contextKey);
       const { requestText, segmentCount } = translationRequestFor(
-        element,
+        unit.kind === "element" ? element : unit,
         text,
       );
-      const formatKey = hashCacheKey(requestText, settings);
+      const formatKey = hashCacheKey(requestText, settings, contextKey);
       const cached = cache[key];
       if (
         typeof cached?.translation === "string" &&
         cached.translation &&
         (!segmentCount || cached.formatKey === formatKey)
       ) {
-        insertTranslation(
-          element,
+        applyResolvedUnit(
+          unit,
           {
             translation: cached.translation,
             segments:
@@ -121,20 +254,52 @@
                 ? cached.segments
                 : null,
           },
-          currentTask.translations,
+          activeMode,
+          currentTask,
         );
         if (claimedJob) settleJob(claimedJob);
         completed += 1;
       } else if (requestText.length > BATCH_MAX_CHARS) {
-        // ponytail: reject oversized blocks; add sentence chunking only when
-        // real pages justify the marker and cancellation complexity.
-        const job = claimedJob || beginJob(element);
+        if (typeof splitOversizedText === "function") {
+          const parts = splitOversizedText(text, BATCH_MAX_CHARS);
+          if (parts.length > 1) {
+            const job = claimedJob || beginJob(unit);
+            if (!claimedJob) trackJob(job, currentTask);
+            const assembly = {
+              unit,
+              job,
+              key,
+              formatKey,
+              parts: new Array(parts.length),
+              remaining: parts.length,
+            };
+            chunkedAssemblies.set(unit, assembly);
+            parts.forEach((partText, partIndex) => {
+              const partKey = hashCacheKey(partText, settings, contextKey);
+              records.push({
+                element,
+                unit,
+                formatKey: partKey,
+                job,
+                key: partKey,
+                requestText: partText,
+                segmentCount: 0,
+                text: partText,
+                assembly,
+                partIndex,
+              });
+            });
+            continue;
+          }
+        }
+        const job = claimedJob || beginJob(unit);
         if (!claimedJob) trackJob(job, currentTask);
         settleJob(job, "error");
         oversized.push(requestText.length);
       } else {
         records.push({
           element,
+          unit,
           formatKey,
           job: claimedJob,
           key,
@@ -145,7 +310,10 @@
       }
     }
 
-    const total = completed + records.length;
+    const seenUnits = new Set();
+    for (const r of records) seenUnits.add(r.unit || r.element);
+    const total = completed + seenUnits.size;
+
     if (!total) {
       if (oversized.length) throw oversizedBlocksError(oversized);
       if (showProgress) toast("No new translatable blocks found");
@@ -155,6 +323,7 @@
     if (showProgress) {
       toast(`Translating ${completed}/${activeTotal}`, 0);
     }
+    if (currentTask.pill) updatePagePill(currentTask, completed, activeTotal);
 
     const applyResolvedPairs = (pairs) => {
       const cacheEntries = {};
@@ -164,9 +333,11 @@
           group.segmentCount,
         );
         const unchanged =
-          typeof comparableText === "function"
-            ? comparableText(result.translation) === comparableText(group.text)
-            : result.translation === group.text;
+          typeof isNoTranslationResult === "function"
+            ? isNoTranslationResult(result.translation, group.text, currentTask.autoPage)
+            : typeof comparableText === "function"
+              ? comparableText(result.translation) === comparableText(group.text)
+              : result.translation === group.text;
         if (!unchanged) {
           cacheEntries[group.key] = {
             ...result,
@@ -175,25 +346,46 @@
           };
         }
         for (const record of group.entries) {
-          const { element, formatKey, job } = record;
-          if (pendingJobs.get(element) !== job || job.cancelled) {
-            activeTotal -= 1;
+          const { element, unit, formatKey, job, assembly, partIndex } = record;
+          const jobKey = unitKeyFor(unit || element);
+          if (pendingJobs.get(jobKey) !== job || job.cancelled) {
+            if (!assembly) activeTotal -= 1;
             continue;
           }
-          if (!recordMatchesElement(record, settings)) {
+          if (assembly) {
+            assembly.parts[partIndex] = unchanged ? record.text : result.translation;
+            assembly.remaining -= 1;
+            if (assembly.remaining <= 0) {
+              const combined = assembly.parts.join("\n\n");
+              const finalResult = { translation: combined, segments: null };
+              cacheEntries[assembly.key] = {
+                ...finalResult,
+                formatKey: assembly.formatKey,
+                at: Date.now(),
+              };
+              const liveMode = currentTask.mode || activeMode;
+              applyResolvedUnit(assembly.unit, finalResult, liveMode, currentTask);
+              settleJob(job);
+              completed += 1;
+            }
+            continue;
+          }
+          if (!recordMatchesElement(record, settings, contextKey)) {
             settleJob(job);
             activeTotal -= 1;
             continue;
           }
           if (!unchanged || !currentTask.autoPage) {
-            insertTranslation(
-              element,
+            const liveMode = currentTask.mode || activeMode;
+            applyResolvedUnit(
+              unit || { kind: "element", element },
               {
                 translation: result.translation,
                 segments:
                   formatKey === group.formatKey ? result.segments : null,
               },
-              currentTask.translations,
+              liveMode,
+              currentTask,
             );
           }
           settleJob(job);
@@ -206,6 +398,7 @@
       if (showProgress) {
         toast(`Translating ${completed}/${activeTotal}`, 0);
       }
+      if (currentTask.pill) updatePagePill(currentTask, completed, activeTotal);
     };
 
     const batches = makeBatches(groupRecords(records), showProgress);
@@ -219,35 +412,36 @@
         for (const group of batch) {
           const entries = [];
           for (const record of group.entries) {
-            const { element } = record;
+            const { element, unit } = record;
+            const jobKey = unitKeyFor(unit || element);
             let { job } = record;
             if (!element.isConnected) {
               if (job) settleJob(job);
-              activeTotal -= 1;
+              if (!record.assembly) activeTotal -= 1;
               continue;
             }
-            if (translationAfter(element)) {
+            if (!record.assembly && unitHasTranslation(unit || element)) {
               if (job) settleJob(job);
               completed += 1;
               continue;
             }
-            if (!recordMatchesElement(record, settings)) {
+            if (!record.assembly && !recordMatchesElement(record, settings, contextKey)) {
               if (job) settleJob(job);
               activeTotal -= 1;
               continue;
             }
-            const currentJob = pendingJobs.get(element);
+            const currentJob = pendingJobs.get(jobKey);
             if (job) {
               if (currentJob !== job) {
-                activeTotal -= 1;
+                if (!record.assembly) activeTotal -= 1;
                 continue;
               }
             } else {
               if (currentJob) {
-                activeTotal -= 1;
+                if (!record.assembly) activeTotal -= 1;
                 continue;
               }
-              job = beginJob(element);
+              job = beginJob(unit || element);
               trackJob(job, currentTask);
             }
             entries.push({ ...record, job });
@@ -259,6 +453,7 @@
         const request = requestTranslations(
           activeBatch.map((group) => group.requestText || group.text),
           settings,
+          requestContext,
         );
         const activeRequest = { abort: request.abort, jobs: new Set() };
         activeBatch.forEach((group) =>
@@ -310,7 +505,7 @@
           } else {
             responseError ||= error;
             activeBatch[0].entries.forEach(({ job }) => {
-              if (pendingJobs.get(job.element) !== job || job.cancelled) return;
+              if (pendingJobs.get(job.key || job.element) !== job || job.cancelled) return;
               failedJobs.push(job);
               settleJob(job, "error");
               activeTotal -= 1;
@@ -339,7 +534,7 @@
       }
       const remainingJobs = [...currentTask.jobs];
       const failedElements = [...failedJobs, ...remainingJobs]
-        .filter((job) => !pendingJobs.has(job.element) || pendingJobs.get(job.element) === job)
+        .filter((job) => !pendingJobs.has(job.key || job.element) || pendingJobs.get(job.key || job.element) === job)
         .map((job) => job.element)
         .filter((element) => element?.isConnected && !translationAfter(element));
       remainingJobs.forEach((job) => settleJob(job, "error"));
@@ -352,72 +547,287 @@
     if (showProgress && !currentTask.cancelled) {
       toast(`Translated ${completed} blocks`);
     }
+    if (currentTask.pill && !currentTask.cancelled) {
+      updatePagePill(currentTask);
+    }
   }
-
 
   function flushSwipeBatch() {
     swipeBatchTimer = undefined;
     const claimedJobs = new Map(
       [...swipeBatch].filter(
-        ([element, job]) => pendingJobs.get(element) === job,
+        ([key, job]) => pendingJobs.get(key) === job,
       ),
     );
     swipeBatch.clear();
     if (!claimedJobs.size) return;
-    translateElements([...claimedJobs.keys()], { claimedJobs }).catch(
-      reportError,
-    );
+    const targets = [...claimedJobs.values()].map((job) => job.unit || job.element);
+    translateElements(targets, { claimedJobs }).catch(reportError);
   }
 
-  function scheduleTranslation(element) {
-    const job = beginJob(element, true);
-    swipeBatch.set(element, job);
+  function scheduleTranslation(unitOrElement) {
+    const key = unitKeyFor(unitOrElement);
+    const job = beginJob(unitOrElement, true);
+    swipeBatch.set(key, job);
     clearTimeout(swipeBatchTimer);
     swipeBatchTimer = setTimeout(flushSwipeBatch, SWIPE_BATCH_MS);
   }
 
-  function handleSwipe(element) {
-    if (!element?.isConnected) return;
-    if (element.classList.contains(TRANSLATION_CLASS)) {
-      removeTranslation(element);
+  function handleSwipe(unitOrElement) {
+    const hostEl = unitHostElement(unitOrElement);
+    if (!hostEl?.isConnected) return;
+    if (hostEl.classList?.contains(TRANSLATION_CLASS)) {
+      removeTranslation(hostEl);
       return;
     }
-    if (cancelJob(element)) return;
-    const existing = translationAfter(element);
+    if (typeof restoreTranslationOnly === "function" && restoreTranslationOnly(unitKeyFor(unitOrElement))) {
+      removeIndicator(hostEl);
+      return;
+    }
+    if (cancelJob(unitOrElement)) return;
+    if (unitOrElement.kind === "run") {
+      if (unitOrElement.translationEl?.isConnected) {
+        removeTranslation(unitOrElement.translationEl);
+        unitOrElement.translationEl = null;
+        removeIndicator(hostEl);
+        return;
+      }
+      scheduleTranslation(unitOrElement);
+      return;
+    }
+    const existing = translationAfter(hostEl);
     if (existing) {
       removeTranslation(existing);
-      removeIndicator(element);
+      removeIndicator(hostEl);
       return;
     }
-    scheduleTranslation(element);
+    scheduleTranslation(unitOrElement);
   }
 
   let pageTask;
   function undoPageTranslations(task) {
-    task.translations.forEach(removeTranslation);
-    task.translations.clear();
+    task.translations?.forEach(removeTranslation);
+    task.translations?.clear();
+    if (typeof restoreTranslationOnly === "function") {
+      task.swapped?.forEach((target) => restoreTranslationOnly(target));
+      task.swapped?.clear();
+    }
+    if (typeof restoreVirtualSplits === "function") {
+      task.virtualElements?.forEach((el) => restoreVirtualSplits(el));
+      task.virtualElements?.clear();
+    }
+    task.results?.clear();
   }
 
-  function observePageBlocks(task) {
-    const roots = pageContentRoots();
-    const elements = document.querySelectorAll(BLOCK_SELECTOR);
-    let count = 0;
-    for (const element of elements) {
-      if (
-        !task.observedBlocks.has(element) &&
-        isTranslatablePageBlock(
-          element,
-          roots,
-          undefined,
-          task.settings?.targetLanguage,
-        )
-      ) {
-        task.observedBlocks.add(element);
-        task.intersectionObserver.observe(element);
-        count += 1;
-      }
+  function collectRenderedBoxes(element, out = []) {
+    for (const child of [
+      ...(element.children || []),
+      ...(element.shadowRoot?.children || []),
+    ]) {
+      if (child.getClientRects?.().length) out.push(child);
+      else collectRenderedBoxes(child, out);
     }
-    return count;
+    return out;
+  }
+
+  function observeUnitWithViewport(task, unit) {
+    const el = unit.element;
+    if (!el?.isConnected) return;
+    if (unit.kind === "element" && (el.getClientRects?.().length || 0) > 0) {
+      task.elementToUnit.set(el, unit);
+      task.intersectionObserver.observe(el);
+      return;
+    }
+    const boxes =
+      (el.getClientRects?.().length || 0) > 0
+        ? [el]
+        : collectRenderedBoxes(el);
+    const targets = boxes.length ? boxes : [el];
+    for (const box of targets) {
+      let set = task.boxToUnits.get(box);
+      if (!set) {
+        set = new Set();
+        task.boxToUnits.set(box, set);
+      }
+      set.add(unit);
+      task.boxObserver.observe(box);
+    }
+  }
+
+  function expandVirtualUnitForPage(task, unit) {
+    if (
+      unit.kind !== "element" ||
+      unit.element.matches?.(POST_TEXT_SELECTOR) ||
+      typeof extractVirtualParagraphUnits !== "function" ||
+      typeof materializeVirtualParagraphSplits !== "function"
+    ) {
+      return [unit];
+    }
+    const len = sourceText(unit.element).length;
+    if (len < 280) return [unit];
+    if (!extractVirtualParagraphUnits(unit.element)) return [unit];
+    const split = materializeVirtualParagraphSplits(unit.element);
+    if (!split?.units?.length || split.units.length < 2) return [unit];
+    task.virtualElements.add(unit.element);
+    return split.units;
+  }
+
+  async function observePageBlocks(task) {
+    if (task.observing || task.cancelled) return 0;
+    task.observing = true;
+    try {
+      const roots = [document.body || document.documentElement].filter(Boolean);
+      let count = 0;
+      const targetLanguage = task.settings?.targetLanguage || "";
+      const walkGenId = `${task.walkId}-${++task.walkPass}`;
+
+      const collected = [];
+      for (const root of roots) {
+        if (typeof collectPageUnitsChunked === "function") {
+          const units = await collectPageUnitsChunked(root, {
+            pageMode: true,
+            targetLanguage,
+            walkId: walkGenId,
+            onBlocked: (el) => task.blockedElements.add(el),
+            shouldContinue: () => !task.cancelled,
+          });
+          if (!units || task.cancelled) return count;
+          collected.push(...units);
+        }
+      }
+
+      for (const unit of collected) {
+        if (task.cancelled) return count;
+        if (unit.kind === "element") {
+          if (task.observedElements.has(unit.element)) continue;
+          task.observedElements.add(unit.element);
+          if (unit.element.getRootNode?.() instanceof ShadowRoot) {
+            addStyles(unit.element.getRootNode());
+          }
+          // Huge virtual containers split before viewport observation so they translate incrementally on scroll
+          const expanded =
+            sourceText(unit.element).length > BATCH_MAX_CHARS
+              ? expandVirtualUnitForPage(task, unit)
+              : [unit];
+          for (const subUnit of expanded) {
+            observeUnitWithViewport(task, subUnit);
+            count += 1;
+          }
+        } else {
+          const runSig = `${unit.nodes?.[0]?.nodeValue || ""}\u0000${unit.text}`;
+          let seenRuns = task.observedRuns.get(unit.element);
+          if (!seenRuns) {
+            seenRuns = new Set();
+            task.observedRuns.set(unit.element, seenRuns);
+          }
+          if (seenRuns.has(runSig)) continue;
+          seenRuns.add(runSig);
+          observeUnitWithViewport(task, unit);
+          count += 1;
+        }
+      }
+      if (task.pill) updatePagePill(task);
+      return count;
+    } finally {
+      task.observing = false;
+    }
+  }
+
+  function updatePagePill(task, done = null, total = null) {
+    const pill = task?.pill;
+    if (!pill?.isConnected) return;
+    const status = pill.querySelector('[data-role="status"]');
+    const modeBtn = pill.querySelector('[data-action="mode"]');
+    const ctxBtn = pill.querySelector('[data-action="context"]');
+    if (status) {
+      const count = task.results?.size || 0;
+      status.textContent =
+        done !== null && total !== null && done < total
+          ? `譯 ${done}/${total}`
+          : count > 0
+            ? `已譯 ${count}`
+            : "翻譯中";
+    }
+    if (modeBtn) {
+      modeBtn.textContent = task.mode === "translationOnly" ? "譯文" : "雙語";
+      modeBtn.setAttribute("aria-pressed", String(task.mode === "translationOnly"));
+    }
+    if (ctxBtn) {
+      ctxBtn.setAttribute("aria-pressed", String(Boolean(task.smartContext)));
+    }
+  }
+
+  function mountPagePill(task) {
+    removePagePill(task);
+    const pill = document.createElement("div");
+    pill.className = PILL_CLASS;
+    pill.dataset.touchTranslateUi = "";
+    pill.setAttribute("role", "region");
+    pill.setAttribute("aria-label", "Touch Translate page controls");
+
+    const status = document.createElement("span");
+    status.dataset.role = "status";
+    status.textContent = "準備中";
+
+    const modeBtn = document.createElement("button");
+    modeBtn.type = "button";
+    modeBtn.dataset.action = "mode";
+    modeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (task.cancelled) return;
+      task.mode = task.mode === "translationOnly" ? "bilingual" : "translationOnly";
+      if (typeof saveTextPreferences === "function") {
+        saveTextPreferences({ mode: task.mode });
+      }
+      switchTaskDisplayMode(task, task.mode);
+      updatePagePill(task);
+      toast(task.mode === "translationOnly" ? "Switched to translation-only" : "Switched to bilingual");
+    });
+
+    const ctxBtn = document.createElement("button");
+    ctxBtn.type = "button";
+    ctxBtn.dataset.action = "context";
+    ctxBtn.textContent = "AI";
+    ctxBtn.title = "Toggle AI Smart Context";
+    ctxBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (task.cancelled) return;
+      task.smartContext = !task.smartContext;
+      if (typeof saveTextPreferences === "function") {
+        saveTextPreferences({ smartContext: task.smartContext });
+      }
+      updatePagePill(task);
+      toast(
+        task.smartContext
+          ? "AI Smart Context enabled (applies to new blocks)"
+          : "AI Smart Context disabled",
+      );
+      if (task.smartContext && typeof getOrCreateWebPageSummary === "function") {
+        void getOrCreateWebPageSummary(task.settings, task.abortController?.signal).catch(() => {});
+      }
+    });
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.dataset.action = "stop";
+    stopBtn.setAttribute("aria-label", "Stop page translation");
+    stopBtn.textContent = "✕";
+    stopBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      stopPageTranslation(task, "Automatic page translation undone", true);
+    });
+
+    pill.append(status, modeBtn, ctxBtn, stopBtn);
+    document.documentElement.dataset.touchTranslatePillActive = "true";
+    document.documentElement.append(pill);
+    task.pill = pill;
+    updatePagePill(task);
+  }
+
+  function removePagePill(task) {
+    if (task?.pill?.isConnected) task.pill.remove();
+    if (task) task.pill = null;
+    delete document.documentElement?.dataset?.touchTranslatePillActive;
   }
 
   function stopPageTranslation(
@@ -427,11 +837,14 @@
   ) {
     if (pageTask === task) pageTask = undefined;
     task.cancelled = true;
+    task.abortController?.abort();
     clearTimeout(task.refreshTimer);
     clearTimeout(task.scheduleTimer);
     task.observer?.disconnect();
     task.intersectionObserver?.disconnect();
-    [...task.jobs].forEach((job) => cancelJob(job.element));
+    task.boxObserver?.disconnect();
+    removePagePill(task);
+    [...task.jobs].forEach((job) => cancelJob(job.key || job.element));
     if (removeTranslations) undoPageTranslations(task);
     if (message) toast(message);
   }
@@ -442,31 +855,24 @@
       task.rerun = true;
       return;
     }
-    const roots = pageContentRoots();
     const viewportHeight =
       innerHeight || document.documentElement.clientHeight;
-    const blocks = [...task.pendingBlocks]
-      .filter((element) => {
-        const eligible = isTranslatablePageBlock(
-          element,
-          roots,
-          undefined,
-          task.settings?.targetLanguage,
-        );
-        if (!eligible) task.observedBlocks.delete(element);
-        return eligible;
+    const units = [...task.pendingUnits]
+      .filter((unit) => {
+        const el = unit.element;
+        return Boolean(el?.isConnected && !unitHasTranslation(unit));
       })
-      .map((element) => ({
-        element,
-        rect: element.getBoundingClientRect(),
+      .map((unit) => ({
+        unit,
+        rect: unit.element.getBoundingClientRect(),
       }))
       .sort((a, b) =>
         compareViewportPriority(a.rect, b.rect, viewportHeight),
       )
-      .map(({ element }) => element);
-    task.pendingBlocks.clear();
-    if (!blocks.length) return;
-    task.running = translateElements(blocks, {
+      .map(({ unit }) => unit);
+    task.pendingUnits.clear();
+    if (!units.length) return;
+    task.running = translateElements(units, {
       showProgress,
       task,
     })
@@ -495,30 +901,48 @@
     }
     const settings = await readySettings();
     if (!settings) return;
+    const prefs =
+      typeof loadTextPreferences === "function"
+        ? loadTextPreferences()
+        : { mode: "bilingual", smartContext: false };
     const task = {
       autoPage: true,
       cancelled: false,
+      abortController: typeof AbortController === "function" ? new AbortController() : null,
       initialRun: true,
       jobs: new Set(),
-      observedBlocks: new WeakSet(),
-      pendingBlocks: new Set(),
+      mode: prefs.mode,
+      smartContext: prefs.smartContext,
+      walkId: `w${Date.now().toString(36)}`,
+      walkPass: 0,
+      observedElements: new WeakSet(),
+      observedRuns: new WeakMap(),
+      blockedElements: new Set(),
+      elementToUnit: new WeakMap(),
+      boxToUnits: new WeakMap(),
+      pendingUnits: new Set(),
+      results: new Map(),
       rerun: false,
       settings,
       translations: new Set(),
+      swapped: new Set(),
+      virtualElements: new Set(),
     };
     task.schedule = () => {
       clearTimeout(task.scheduleTimer);
+      const delay = task.initialRun ? 16 : 60;
       task.scheduleTimer = setTimeout(() => {
         const isFirst = task.initialRun;
         task.initialRun = false;
         runPageTranslation(task, isFirst);
-      }, 60);
+      }, delay);
     };
     const isOwnNode = (node) =>
       node?.nodeType === 1 &&
       (isSuiteUi(node) ||
         node.classList?.contains(TRANSLATION_CLASS) ||
-        node.classList?.contains(INDICATOR_CLASS));
+        node.classList?.contains(INDICATOR_CLASS) ||
+        node.classList?.contains(PILL_CLASS));
     const isOwnMutation = (record) => {
       if (
         isOwnNode(record.target) ||
@@ -545,7 +969,7 @@
       }
       clearTimeout(task.refreshTimer);
       task.refreshTimer = setTimeout(() => {
-        if (!task.cancelled) observePageBlocks(task);
+        if (!task.cancelled) void observePageBlocks(task);
       }, PAGE_REFRESH_MS);
     };
     task.observer = new MutationObserver(task.refresh);
@@ -569,9 +993,11 @@
       (entries) => {
         let hasNew = false;
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            task.pendingBlocks.add(entry.target);
-            task.intersectionObserver.unobserve(entry.target);
+          if (!entry.isIntersecting) continue;
+          const unit = task.elementToUnit.get(entry.target);
+          task.intersectionObserver.unobserve(entry.target);
+          if (unit) {
+            task.pendingUnits.add(unit);
             hasNew = true;
           }
         }
@@ -581,6 +1007,33 @@
       },
       { rootMargin: "100% 0px 100% 0px" },
     );
-    if (!observePageBlocks(task)) toast("No new translatable blocks found");
+    task.boxObserver = new IntersectionObserver(
+      (entries) => {
+        let hasNew = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const units = task.boxToUnits.get(entry.target);
+          task.boxObserver.unobserve(entry.target);
+          if (units) {
+            for (const u of units) task.pendingUnits.add(u);
+            task.boxToUnits.delete(entry.target);
+            hasNew = true;
+          }
+        }
+        if (hasNew && !task.cancelled) {
+          task.schedule();
+        }
+      },
+      { rootMargin: "100% 0px 100% 0px" },
+    );
+
     pageTask = task;
+    mountPagePill(task);
+    if (task.smartContext && typeof getOrCreateWebPageSummary === "function") {
+      void getOrCreateWebPageSummary(settings, task.abortController?.signal).catch(() => {});
+    }
+    const observedCount = await observePageBlocks(task);
+    if (!observedCount && !task.cancelled) {
+      toast("No new translatable blocks found");
+    }
   }

@@ -1,9 +1,95 @@
+  const summaryMemoryCache = new Map();
+  const pendingSummaries = new Map();
+
   function shouldSplitBatch(error) {
     return error?.code === "TRANSLATION_RESPONSE_ERROR";
   }
 
-  function hashCacheKey(text, settings) {
+  function contextHashFor(context) {
+    if (!context?.smartContext) return "";
+    const parts = [context.title || "", context.summary || context.description || ""].filter(Boolean);
+    return parts.length ? hashString64(parts.join("\u0000")) : "";
+  }
+
+  function hashCacheKey(text, settings, contextKey = "") {
+    if (contextKey) {
+      return translationCacheKey(`${contextKey}\u0000${text}`, settings, "prompt-v7");
+    }
     return translationCacheKey(text, settings, "prompt-v6");
+  }
+
+  function splitOversizedText(text, maxChars = BATCH_MAX_CHARS) {
+    const raw = String(text || "");
+    if (!raw || raw.length <= maxChars) return raw ? [raw] : [];
+    const chunks = [];
+    const pushPiece = (piece) => {
+      const value = piece.trim();
+      if (!value) return;
+      if (value.length <= maxChars) {
+        const last = chunks[chunks.length - 1];
+        if (last && last.length + value.length + 2 <= maxChars) {
+          chunks[chunks.length - 1] = `${last}\n${value}`;
+        } else {
+          chunks.push(value);
+        }
+        return;
+      }
+      const sentences = value.split(/(?<=[.!?。！？；;])\s+|(?<=[。！？；])/u).filter(Boolean);
+      if (sentences.length > 1) {
+        let cur = "";
+        for (const s of sentences) {
+          if (cur && cur.length + s.length + 1 <= maxChars) {
+            cur += (/\s$/.test(cur) || /^[,.!?。！？]/.test(s) ? "" : " ") + s;
+          } else {
+            if (cur) pushPiece(cur);
+            cur = s.length <= maxChars ? s : "";
+            if (s.length > maxChars) {
+              for (const part of splitByWordsOrLength(s, maxChars)) chunks.push(part);
+            }
+          }
+        }
+        if (cur) chunks.push(cur);
+        return;
+      }
+      for (const part of splitByWordsOrLength(value, maxChars)) chunks.push(part);
+    };
+    for (const para of raw.split(/\n{2,}/)) {
+      if (para.length <= maxChars) {
+        const last = chunks[chunks.length - 1];
+        if (last && last.length + para.length + 2 <= maxChars) {
+          chunks[chunks.length - 1] = `${last}\n\n${para}`;
+        } else {
+          chunks.push(para);
+        }
+      } else {
+        for (const line of para.split(/\n/)) pushPiece(line);
+      }
+    }
+    return chunks.filter(Boolean);
+  }
+
+  function splitByWordsOrLength(text, maxChars) {
+    const out = [];
+    const words = text.split(/(\s+)/);
+    let cur = "";
+    for (const token of words) {
+      if (cur.length + token.length <= maxChars) {
+        cur += token;
+      } else {
+        if (cur.trim()) out.push(cur.trim());
+        if (token.length > maxChars) {
+          for (let i = 0; i < token.length; i += maxChars) {
+            const slice = token.slice(i, i + maxChars).trim();
+            if (slice) out.push(slice);
+          }
+          cur = "";
+        } else {
+          cur = token.trimStart();
+        }
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
   }
 
   function makeBatches(records, prioritizeFirst = false) {
@@ -209,20 +295,229 @@
     );
   }
 
-  function requestTranslations(texts, settings) {
+  function extractWebPageContext() {
+    const title = normalizeText(document.title || "");
+    const description = normalizeText(
+      document
+        .querySelector?.('meta[name="description"], meta[property="og:description"]')
+        ?.getAttribute?.("content") || "",
+    );
+    const candidates = [
+      ...(document.querySelectorAll?.("article, main, [role='main']") || []),
+    ].filter((el) => typeof isVisible === "function" ? isVisible(el) : true);
+    const root = candidates[0] || document.body || document.documentElement;
+    if (!root) return { title, description, content: "" };
+
+    const chunks = [];
+    let total = 0;
+    const collect = (node) => {
+      if (total >= SUMMARY_CONTENT_LIMIT || !node) return;
+      if (node.nodeType === 3) {
+        const val = normalizeText(node.nodeValue);
+        if (val) {
+          const remaining = SUMMARY_CONTENT_LIMIT - total;
+          const slice = val.slice(0, remaining);
+          chunks.push(slice);
+          total += slice.length + 1;
+        }
+        return;
+      }
+      if (node.nodeType !== 1 && !node.tagName) return;
+      if (
+        node.matches?.(NON_TEXT_SELECTOR) ||
+        node.matches?.(PAGE_CHROME_SELECTOR) ||
+        node.hasAttribute?.(SWAPPED_ATTR)
+      ) {
+        if (node.hasAttribute?.(SWAPPED_ATTR)) {
+          const state = swappedStates.get(node);
+          if (state?.sourceText) {
+            const remaining = SUMMARY_CONTENT_LIMIT - total;
+            const slice = state.sourceText.slice(0, remaining);
+            chunks.push(slice);
+            total += slice.length + 1;
+          }
+        }
+        return;
+      }
+      if (typeof getComputedStyle === "function") {
+        const style = getComputedStyle(node);
+        if (
+          style?.display === "none" ||
+          style?.visibility === "hidden" ||
+          style?.visibility === "collapse"
+        ) {
+          return;
+        }
+      }
+      for (const child of node.childNodes || node.children || []) {
+        collect(child);
+        if (total >= SUMMARY_CONTENT_LIMIT) break;
+      }
+    };
+    collect(root);
+    return {
+      title,
+      description,
+      content: chunks.join(" ").slice(0, SUMMARY_CONTENT_LIMIT).trim(),
+    };
+  }
+
+  function loadSummaryCache() {
+    if (typeof GM_getValue !== "function") return {};
+    const saved = GM_getValue(SUMMARY_CACHE_KEY, {});
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  }
+
+  function saveSummaryCache(key, summary) {
+    if (typeof GM_setValue !== "function" || !summary) return;
+    const cache = loadSummaryCache();
+    cache[key] = { summary, at: Date.now() };
+    const keys = Object.keys(cache);
+    if (keys.length > SUMMARY_CACHE_LIMIT) {
+      keys
+        .sort((a, b) => (cache[a]?.at || 0) - (cache[b]?.at || 0))
+        .slice(0, keys.length - SUMMARY_CACHE_LIMIT)
+        .forEach((oldKey) => delete cache[oldKey]);
+    }
+    GM_setValue(SUMMARY_CACHE_KEY, cache);
+  }
+
+  function requestWebPageSummary(title, content, settings) {
+    const systemPrompt =
+      "Summarize the following webpage content in 2-3 concise sentences. Focus on the main topic, domain, key entities, and tone so a translator can keep terminology consistent. Return JSON {\"summary\":\"...\"}.";
+    const userContent = `Title: ${title || "(untitled)"}\n\nContent:\n${content}`;
+    return sendProviderRequest(settings, {
+      expectedFormat: '{"summary":"..."}',
+      schemaName: "webpage_summary",
+      allowGenericSchemaFallback: true,
+      systemPrompt,
+      userContent,
+      geminiParts: [{ text: userContent }],
+      parseResponse: (raw) => {
+        const cleaned = String(raw || "")
+          .trim()
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/, "");
+        if (!cleaned) return "";
+        try {
+          const parsed = JSON.parse(cleaned);
+          return normalizeText(parsed?.summary || "");
+        } catch {
+          return normalizeText(cleaned);
+        }
+      },
+      schema: {
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+        additionalProperties: false,
+      },
+    });
+  }
+
+  async function getOrCreateWebPageSummary(settings, signal) {
+    const context = extractWebPageContext();
+    if (!context.content || context.content.length < 80) {
+      return { ...context, summary: context.description || "", smartContext: true };
+    }
+    const cacheKey = translationCacheKey(
+      `${context.title}\u0000${context.content}`,
+      settings,
+      "web-summary-v1",
+    );
+    if (summaryMemoryCache.has(cacheKey)) {
+      return { ...context, summary: summaryMemoryCache.get(cacheKey), smartContext: true };
+    }
+    const stored = loadSummaryCache()[cacheKey];
+    if (typeof stored?.summary === "string" && stored.summary) {
+      summaryMemoryCache.set(cacheKey, stored.summary);
+      return { ...context, summary: stored.summary, smartContext: true };
+    }
+
+    let pending = pendingSummaries.get(cacheKey);
+    if (!pending) {
+      const req = requestWebPageSummary(context.title, context.content, settings);
+      pending = req.promise
+        .then((summary) => {
+          if (summary) {
+            summaryMemoryCache.set(cacheKey, summary);
+            saveSummaryCache(cacheKey, summary);
+          }
+          return summary || context.description || "";
+        })
+        .catch((error) => {
+          if (error?.name === "AbortError") throw error;
+          return context.description || "";
+        })
+        .finally(() => {
+          pendingSummaries.delete(cacheKey);
+        });
+      pendingSummaries.set(cacheKey, pending);
+      if (signal) {
+        signal.addEventListener("abort", () => req.abort(), { once: true });
+      }
+    }
+    const summary = await pending;
+    return { ...context, summary, smartContext: true };
+  }
+
+  function isNoTranslationResult(translation, source, autoPage) {
+    const trimmed = String(translation || "").trim();
+    if (!trimmed) return false;
+    if (trimmed === NO_TRANSLATE_SENTINEL) return true;
+    if (!autoPage) return false;
+    return typeof comparableText === "function"
+      ? comparableText(trimmed) === comparableText(source)
+      : trimmed === source;
+  }
+
+  function requestTranslations(texts, settings, context = null) {
     const hasInlineTags = texts.some((text) => /<\d+>/.test(text));
-    const systemPrompt = [
+    const hasAtoms = texts.some((text) => /⟪\d+⟫/.test(text));
+    const hasSmartContext = Boolean(
+      context?.smartContext &&
+        (context.title || context.summary || context.description),
+    );
+    const systemPromptParts = [
       translationRulesFor(settings.targetLanguage),
       `Translate every input string completely into ${settings.targetLanguage}, including foreign-language parts in mixed-language blocks and converting script variants (such as Simplified Chinese to zh-TW).`,
       "Each input string is a complete text block. Read the whole block before translating; use neighboring blocks only for terminology and pronoun consistency.",
       "Preserve paragraph breaks and line breaks within each block. Keep content in its original array slot; never merge, split, or move content between slots.",
-      ...(hasInlineTags
-        ? [
-            "When an input string contains numbered tags like <0>...</0>, preserve those exact tags balanced around the corresponding translated phrases in natural target-language word order; never add tags to strings that do not contain them.",
-          ]
-        : []),
+    ];
+    if (hasInlineTags) {
+      systemPromptParts.push(
+        "When an input string contains numbered tags like <0>...</0>, preserve those exact tags balanced around the corresponding translated phrases in natural target-language word order; never add tags to strings that do not contain them.",
+      );
+    }
+    if (hasAtoms) {
+      systemPromptParts.push(
+        "When an input string contains opaque formula/code placeholders like ⟪0⟫, keep those exact placeholders verbatim in natural target-language word order without translating or altering them.",
+      );
+    }
+    if (context?.allowSentinel) {
+      systemPromptParts.push(
+        `If an input string consists solely of ${settings.targetLanguage} text or non-translatable brand names, handles, URLs, numbers, or code, output "${NO_TRANSLATE_SENTINEL}" for that slot; never skip foreign-language phrases.`,
+      );
+    }
+    if (hasSmartContext) {
+      const meta = [
+        context.title ? `Webpage title: ${context.title}` : "",
+        context.summary
+          ? `Webpage summary: ${context.summary}`
+          : context.description
+            ? `Webpage description: ${context.description}`
+            : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      systemPromptParts.push(
+        `Document context (use silently only to resolve ambiguity, terminology, pronouns, and register; never translate or mention it): ${meta}`,
+      );
+    }
+    systemPromptParts.push(
       'Return a JSON object with a "translations" array in the same order and length as the input array.',
-    ].join(" ");
+    );
+    const systemPrompt = systemPromptParts.join(" ");
     const userPrompt = [
       `Translate the following web page content into ${settings.targetLanguage}:`,
       JSON.stringify(texts),

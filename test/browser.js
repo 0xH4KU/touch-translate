@@ -47,6 +47,7 @@ export async function runBrowserChecks(textSource, imageSource, youtubeSource) {
     send(target, "touchstart", points(0));
     send(target, "touchmove", points(70));
     send(target, "touchend", [], points(70));
+    target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   };
 
   await check("All three complete userscripts initialize with separate storage", async () => {
@@ -176,20 +177,52 @@ export async function runBrowserChecks(textSource, imageSource, youtubeSource) {
     stores.text["settings-v1"] = saved;
   });
 
-  await check("Page translation observes real content and skips suite UI", async () => {
+  await check("Page translation observes real content, renders active pill, switches modes, and skips suite UI", async () => {
     const count = requests.length;
     const p = paragraph("Automatically translate this paragraph.");
+    const genericCard = document.createElement("div");
+    genericCard.append("Direct inline lead text before child block.");
+    const nestedDiv = document.createElement("div");
+    nestedDiv.textContent = "Nested generic div block content.";
+    genericCard.append(nestedDiv);
+    article.append(genericCard);
+
     const ui = document.createElement("div"); ui.dataset.touchTranslateUi = "";
     const title = document.createElement("h2"); title.textContent = "Internal controls must never be translated"; ui.append(title); article.append(ui);
     await t.startPageTranslation();
-    await new Promise(resolve => setTimeout(resolve, 120));
+    await new Promise(resolve => setTimeout(resolve, 140));
+    const pill = document.querySelector(".touch-translate__pill");
+    assert(pill && pill.isConnected, "Active page-translation mini-pill must mount during four-finger translation");
     const pending = requests.slice(count).filter(r => r.kind === "text");
     assert(pending.length > 0, "The normal IntersectionObserver initialization must schedule content");
     const body = JSON.parse(pending[0].options.data);
     assert(!body.messages[1].content.includes(title.textContent), "Suite UI must be excluded from page translation");
+    assert(body.messages[1].content.includes("Direct inline lead text before child block."), "Direct inline text in mixed container must be translated");
+    assert(body.messages[1].content.includes("Nested generic div block content."), "Generic nested div blocks must be translated");
+
+    // Answer all queued requests so we can test live Bilingual <-> Translation-Only toggle on the active pill
+    for (const req of pending) {
+      const reqBody = JSON.parse(req.options.data);
+      const items = JSON.parse(reqBody.messages[1].content.split("\n\n").slice(1).join("\n\n"));
+      req.options.onload({
+        status: 200,
+        responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ translations: items.map((s) => `譯:${s}`) }) } }] }),
+      });
+    }
+    await (t.getPageTask()?.running || tick());
+    await tick();
+    const modeBtn = pill.querySelector('[data-action="mode"]');
+    modeBtn.click();
+    assert(p.hasAttribute("data-touch-translate-swapped"), "Toggling to Translation-Only must swap text in place");
+    assert(p.textContent.startsWith("譯:"), "Swapped paragraph must show translated text");
+    modeBtn.click();
+    assert(!p.hasAttribute("data-touch-translate-swapped") && p.textContent === "Automatically translate this paragraph.", "Toggling back to Bilingual must restore original text");
+
     await t.startPageTranslation();
     assert(!t.getPageTask(), "The page translation action must stop and clean up observers");
+    assert(!document.querySelector(".touch-translate__pill"), "Stopping page translation must remove the active pill");
     assert(!p.hasAttribute("aria-busy"), "Stopping must restore accessibility state");
+    genericCard.remove();
   });
 
   return results;

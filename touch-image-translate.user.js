@@ -402,6 +402,11 @@
       inputs.apiKey.placeholder = "Leave blank to keep current key";
     }
 
+    const extraNodes =
+      typeof extraSettingsFields === "function"
+        ? extraSettingsFields(field, inputs, current) || []
+        : [];
+
     const error = document.createElement("p");
     error.dataset.error = "";
     error.setAttribute("role", "alert");
@@ -423,6 +428,7 @@
       targetLanguage,
       thinkingLevel,
       apiKey,
+      ...extraNodes,
       error,
       actions,
     );
@@ -462,6 +468,9 @@
             ),
           );
           GM_setValue(SETTINGS_KEY, result);
+          if (typeof saveExtraSettings === "function") {
+            saveExtraSettings(data, inputs);
+          }
           closeDialog();
           toast("API settings saved");
         } catch (settingsError) {

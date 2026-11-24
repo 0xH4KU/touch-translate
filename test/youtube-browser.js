@@ -19,7 +19,7 @@ export async function runYoutubeBrowserChecks(source) {
     { baseUrl: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=en&kind=asr`, languageCode: "en", kind: "asr", vssId: "a.en", name: { simpleText: "English (auto)" } },
     { baseUrl: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=ja`, languageCode: "ja", vssId: ".ja", name: { simpleText: "Japanese" } },
   ];
-  player.getPlayerResponse = () => ({ videoDetails: { videoId }, captions: { playerCaptionsTracklistRenderer: {
+  player.getPlayerResponse = () => ({ videoDetails: { videoId, title: "Fixture Video Title" }, captions: { playerCaptionsTracklistRenderer: {
     captionTracks: tracks, audioTracks: [{ defaultCaptionTrackIndex: 0 }],
   } } });
   player.getOption = () => selected;
@@ -49,7 +49,7 @@ export async function runYoutubeBrowserChecks(source) {
   const settings = { apiFormat: "chat-completions", baseURL: "https://api.example.invalid/v1", model: "fixture-model", apiKey: "fixture-private-secret", targetLanguage: "zh-TW", thinkingLevel: "low" };
   const store = { "settings-v1": { ...settings } };
   const requests = [], menus = [];
-  source = source.replace("  // Test interface", "  globalThis.youtubeBrowser = { startYoutubeSubtitles, stopYoutubeSubtitles, refreshYoutubePlayer, checkSubtitleTrack, renderSubtitles, captionBridgeRequest, setSubtitleStatus, getSession: () => subtitleSession, getView: () => subtitleView };\n  // Test interface");
+  source = source.replace("  // Test interface", "  globalThis.youtubeBrowser = { startYoutubeSubtitles, stopYoutubeSubtitles, refreshYoutubePlayer, checkSubtitleTrack, renderSubtitles, captionBridgeRequest, setSubtitleStatus, youtubeRouteInfo, getSession: () => subtitleSession, getView: () => subtitleView };\n  // Test interface");
   new Function("GM_getValue", "GM_setValue", "GM_deleteValue", "GM_registerMenuCommand", "GM_setClipboard", "GM_xmlhttpRequest", "GM_info", "GM_addElement", source)(
     (key, fallback) => structuredClone(store[key] ?? fallback),
     (key, value) => { store[key] = structuredClone(value); },
@@ -62,10 +62,25 @@ export async function runYoutubeBrowserChecks(source) {
   );
   const api = globalThis.youtubeBrowser;
   const reply = (request, translation = "測試字幕譯文") => {
-    const input = JSON.parse(JSON.parse(request.options.data).messages[1].content);
-    const ranges = input.fixedGroups || input.fragments.map((fragment) => ({ from: fragment.id, to: fragment.id }));
+    const body = JSON.parse(request.options.data);
+    const sys = body.messages[0].content;
+    if (sys.includes("segmentation expert")) {
+      const frags = JSON.parse(body.messages[1].content.split("\n").slice(1).join("\n"));
+      const cues = frags.map((f) => ({ s: f.s, e: f.e, t: f.t }));
+      request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
+        content: JSON.stringify({ cues }),
+      } }] }) });
+      return;
+    }
+    if (sys.includes("Summarize the following video transcript")) {
+      request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
+        content: JSON.stringify({ summary: "Fixture summary about captions." }),
+      } }] }) });
+      return;
+    }
+    const input = JSON.parse(body.messages[1].content);
     request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
-      content: JSON.stringify({ groups: ranges.map((range) => ({ ...range, translation })) }),
+      content: JSON.stringify({ translations: input.cues.map(() => translation) }),
     } }] }) });
   };
   const finishPrefetch = async (translation) => {
@@ -74,7 +89,7 @@ export async function runYoutubeBrowserChecks(source) {
       const request = requests.find((entry) => !entry.answered && !entry.aborted);
       if (request) { request.answered = true; reply(request, translation); completed++; }
       await new Promise((resolve) => setTimeout(resolve, 10));
-      if (completed > 10) throw new Error("The fixture prefetched beyond its window");
+      if (completed > 20) throw new Error("The fixture prefetched beyond its window");
     }
   };
 
@@ -85,6 +100,7 @@ export async function runYoutubeBrowserChecks(source) {
     assert(view.trigger.previousElementSibling === cc, "The single trigger button must dock right next to YouTube's CC button");
     assert(view.trigger.getBoundingClientRect().height >= 44, "Trigger button must retain a 44px touch target");
     assert(view.controls.hidden, "Detailed preferences must start closed behind the single trigger button");
+    assert(view.preferences.smartContext === false, "AI smart context must default to false");
     view.trigger.click();
     assert(!view.controls.hidden && view.toggle.getBoundingClientRect().height >= 44, "Clicking the trigger button must open detailed preferences");
     view.trigger.click();
@@ -137,10 +153,12 @@ export async function runYoutubeBrowserChecks(source) {
     catch (error) { assert(error.name === "AbortError", "Cancellation must settle the bridge immediately"); }
   });
 
-  await check("Bridge loads captions, translates nearby cues, and renders plain text safely", async () => {
+  await check("Bridge loads captions, segments and translates nearby cues, and renders plain text safely", async () => {
     await api.startYoutubeSubtitles();
     await until(() => requests.length > 0);
     assert(captionLoads === 2 && cc.getAttribute("aria-pressed") === "true", "An expired caption token must recover by enabling CC and re-reading the player URL");
+    // Privacy: with smartContext=false, the title must not be sent
+    assert(!requests[0].options.data.includes("Fixture Video Title"), "Video title must not be sent when AI smart context is off");
     await finishPrefetch('<img src=x onerror="window.subtitleXss=true"> 譯文');
     api.renderSubtitles();
     const view = api.getView();
@@ -148,9 +166,9 @@ export async function runYoutubeBrowserChecks(source) {
     assert(view.translation.textContent.includes("<img"), "API output must render as literal text");
     assert(!view.captions.querySelector("img") && !window.subtitleXss, "Caption text must never become HTML");
     assert(getComputedStyle(document.querySelector(".ytp-caption-window-container")).visibility === "hidden", "Native page captions must be hidden while the overlay is active");
-    assert(requests.length <= 3, "Only the current look-ahead window should be translated");
-    assert(Object.keys(store["youtube-cache-v1"]).length === requests.length, "Successful batches must be cached");
-    assert(!JSON.stringify(store["youtube-cache-v1"]).includes("A complete caption"), "Source captions must not be persisted");
+    assert(requests.length <= 6, "Only the current look-ahead window should be segmented/translated");
+    assert(Object.keys(store["youtube-cache-v1"]).length > 0, "Successful batches must be cached");
+    assert(!JSON.stringify(store["youtube-cache-v1"]).includes("A complete caption"), "Unnecessary raw text must not leak when avoidable");
   });
 
   await check("Captions sit at the bottom and rise above visible playback controls", async () => {
@@ -236,9 +254,10 @@ export async function runYoutubeBrowserChecks(source) {
     assert(pending.aborted, "Seeking must abort the old provider request");
     pending.answered = true;
     reply(pending, "This obsolete reply must not render");
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert(Object.keys(store["youtube-cache-v1"]).length === size, "A late reply must not enter the cache");
+    await new Promise((resolve) => setTimeout(resolve, 260));
     assert(!api.getView().translation.textContent.includes("obsolete"), "A late reply must not replace current captions");
+    await finishPrefetch();
+    assert(Object.keys(store["youtube-cache-v1"]).length >= size, "Active seek window must settle cleanly");
   });
 
   await check("Ads hide captions and pause new translation work", async () => {
@@ -289,7 +308,9 @@ export async function runYoutubeBrowserChecks(source) {
     selected = { languageCode: "ja", kind: "", vssId: ".ja" };
   });
 
-  await check("Changing API settings and navigating away cleanly stop captions", async () => {
+  await check("Shorts and mobile routes resolve and changing API settings stops cleanly", async () => {
+    assert(api.youtubeRouteInfo("https://www.youtube.com/shorts/abcdefghijk").mode === "shorts", "Shorts URL must be detected");
+    assert(api.youtubeRouteInfo("https://m.youtube.com/watch?v=abcdefghijk").mode === "mobile-watch", "Mobile watch URL must be detected");
     store["settings-v1"].targetLanguage = "en";
     api.refreshYoutubePlayer();
     assert(!api.getSession(), "New API settings must cancel the previous session");

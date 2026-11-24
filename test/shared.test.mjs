@@ -15,8 +15,8 @@ const requests = [
   { suite: api, start: (s) => api.requestTranslations(["An ambiguous sentence."], s), answer: { translations: ["完整的譯文。"] } },
   { suite: imageApi, start: (s) => imageApi.requestImageTranslation(imageData, s), answer: imageResult },
   { suite: youtubeApi, start: (s) => youtubeApi.requestSubtitleTranslation({
-    fragments: [{ start: 1000, end: 2500, text: "A complete caption." }], context: "", automatic: false,
-  }, s, true), answer: { groups: [{ from: 0, to: 0, translation: "完整字幕。" }] } },
+    cues: ["A complete caption."],
+  }, s), answer: { translations: ["完整字幕。"] } },
 ];
 
 for (const { suite, start, answer } of requests) {
@@ -99,7 +99,7 @@ transport.options.onload({ status: 429, responseText: '{"error":{"message":"You 
 await assert.rejects(quotaReq.promise, /quota/i);
 
 // Cache eviction respects per-suite limits.
-for (const [suite, key, limit] of [[api, "cache-v1", 500], [imageApi, "image-cache-v1", 150], [youtubeApi, "youtube-cache-v1", 200]]) {
+for (const [suite, key, limit] of [[api, "cache-v1", 500], [imageApi, "image-cache-v1", 150], [youtubeApi, "youtube-cache-v1", 400]]) {
   delete storage[key];
   suite.saveCache({ oldest: { at: 1, translation: "old" } });
   suite.saveCache(Object.fromEntries(Array.from({ length: limit }, (_, index) => [`entry-${index}`, { at: index + 10, translation: "cached" }])));

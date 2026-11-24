@@ -32,11 +32,21 @@
   ].join(", ");
   const TRANSLATION_CLASS = "touch-translate__translation";
   const INDICATOR_CLASS = "touch-translate__indicator";
+  const PILL_CLASS = "touch-translate__pill";
   const ERROR_DIALOG_CLASS = "touch-translate__error-dialog";
   const SETTINGS_DIALOG_CLASS = "touch-translate__settings-dialog";
   const TOAST_CLASS = "touch-translate__toast";
+  const SWAPPED_ATTR = "data-touch-translate-swapped";
+  const WALKED_ATTR = "data-touch-translate-walked";
+  const PREFERENCES_KEY = "text-preferences-v1";
+  const SUMMARY_CACHE_KEY = "summary-v1";
+  const SUMMARY_CACHE_LIMIT = 40;
+  const SUMMARY_CONTENT_LIMIT = 4800;
+  const NO_TRANSLATE_SENTINEL = "{{NO_TRANSLATION_NEEDED}}";
   const indicators = new WeakMap();
   const removingTranslations = new WeakSet();
+  const swappedStates = new WeakMap();
+  const virtualSplits = new WeakMap();
   const CACHE_KEY = "cache-v1";
   const CACHE_LIMIT = 500;
   const BATCH_MAX_ITEMS = 12;
@@ -45,6 +55,7 @@
   const FIRST_BATCH_MAX_CHARS = 1600;
   const SWIPE_BATCH_MS = 80;
   const PAGE_REFRESH_MS = 160;
+  const WALK_BUDGET_MS = 12;
   const COMMIT_HOLD_MS = 140;
   const FOUR_FINGER_MAX_MOVE = 24;
   const FOUR_FINGER_MAX_MS = 700;
@@ -56,6 +67,9 @@
     "form",
     "[role='navigation']",
     "[role='menu']",
+    "[role='menubar']",
+    "[role='tablist']",
+    "[role='toolbar']",
     "[role='banner']",
     "[role='contentinfo']",
     "[aria-hidden='true']",
@@ -77,6 +91,7 @@
     "picture",
     "img",
     "svg",
+    "math",
     "input",
     "textarea",
     "select",
@@ -88,5 +103,60 @@
     "[class*='screen-reader']",
     "[class*='visually-hidden']",
   ].join(", ");
+  const DONT_WALK_TAGS = new Set([
+    "HEAD", "TITLE", "HR", "INPUT", "TEXTAREA", "SELECT", "OPTION",
+    "IMG", "VIDEO", "AUDIO", "PICTURE", "CANVAS", "SOURCE", "TRACK",
+    "META", "SCRIPT", "NOSCRIPT", "STYLE", "LINK", "TEMPLATE",
+    "IFRAME", "OBJECT", "EMBED", "RT", "RP", "PRE", "SVG", "MATH",
+  ]);
+  const ATOMIC_INLINE_TAGS = new Set([
+    "CODE", "KBD", "SAMP", "VAR", "TIME", "SUB", "SUP", "ABBR",
+  ]);
+  const MATH_ATOM_SELECTOR = [
+    "math",
+    "span.katex",
+    ".katex",
+    "mjx-container",
+    ".MathJax",
+    ".MathJax_SVG",
+    ".MathJax_CHTML",
+    "math-renderer",
+    "[aria-labelledby^='MathJax-SVG']",
+    ".mwe-math-element",
+  ].join(", ");
+  const FORCE_BLOCK_TAGS = new Set([
+    "BODY", "H1", "H2", "H3", "H4", "H5", "H6", "P", "LI", "DT", "DD",
+    "BLOCKQUOTE", "FIGCAPTION", "FIGURE", "SUMMARY", "CAPTION", "TD", "TH",
+    "TR", "UL", "OL", "DL", "ARTICLE", "SECTION", "MAIN", "ASIDE",
+    "HEADER", "FOOTER", "NAV", "FORM", "FIELDSET", "ADDRESS", "DETAILS",
+  ]);
+  const ICON_FONT_NAMES = [
+    "material icons",
+    "material symbols",
+    "google symbols",
+    "font awesome",
+    "fontawesome",
+    "codicon",
+    "octicons",
+  ];
 
   const EXPECTED_FORMAT = '{"translations":["..."]}';
+
+  function loadTextPreferences() {
+    const saved = typeof GM_getValue === "function" ? GM_getValue(PREFERENCES_KEY, {}) : {};
+    return {
+      mode: saved?.mode === "translationOnly" ? "translationOnly" : "bilingual",
+      smartContext: saved?.smartContext === true,
+    };
+  }
+
+  function saveTextPreferences(patch = {}) {
+    const next = {
+      ...loadTextPreferences(),
+      ...patch,
+    };
+    next.mode = next.mode === "translationOnly" ? "translationOnly" : "bilingual";
+    next.smartContext = next.smartContext === true;
+    if (typeof GM_setValue === "function") GM_setValue(PREFERENCES_KEY, next);
+    return next;
+  }

@@ -1,9 +1,24 @@
-  function youtubeVideoId(url = location.href) {
+  function youtubeRouteInfo(url = location.href) {
     try {
       const parsed = new URL(url);
-      const id = parsed.searchParams.get("v");
-      return parsed.hostname !== "m.youtube.com" && parsed.pathname === "/watch" && /^[\w-]{11}$/.test(id || "") ? id : null;
+      const host = parsed.hostname.toLowerCase();
+      if (!/^(?:(?:www|m)\.youtube\.com|127\.0\.0\.1|localhost)$/.test(host)) return null;
+      if (parsed.pathname === "/watch") {
+        const id = parsed.searchParams.get("v");
+        return /^[\w-]{11}$/.test(id || "")
+          ? { videoId: id, mode: host === "m.youtube.com" ? "mobile-watch" : "watch" }
+          : null;
+      }
+      const shortsMatch = /^\/shorts\/([\w-]{11})(?:\/|$)/.exec(parsed.pathname);
+      if (shortsMatch) {
+        return { videoId: shortsMatch[1], mode: "shorts" };
+      }
+      return null;
     } catch { return null; }
+  }
+
+  function youtubeVideoId(url = location.href) {
+    return youtubeRouteInfo(url)?.videoId || null;
   }
 
   function chineseScript(value) {
@@ -65,17 +80,38 @@
 
   function youtubeCaptionUrl(track, snapshot) {
     const url = new URL(track.baseUrl);
-    if (url.protocol !== "https:" || url.hostname !== "www.youtube.com" ||
-      url.pathname !== "/api/timedtext" || url.username || url.password ||
-      url.searchParams.get("v") !== snapshot.videoId || url.searchParams.has("tlang")) throw new Error("Invalid YouTube caption URL.");
-    for (const [key, value] of Object.entries({ ...snapshot.clientParams, xorb: "2", xobt: "3", xovt: "3", c: "WEB", cplayer: "UNIPLAYER" })) {
-      if (["cbrand", "cbr", "cbrver", "cos", "cosver", "cplatform", "cver", "xorb", "xobt", "xovt", "c", "cplayer"].includes(key) && typeof value === "string" && value) url.searchParams.set(key, value);
+    if (
+      url.protocol !== "https:" ||
+      !/^(?:www|m)\.youtube\.com$/i.test(url.hostname) ||
+      url.pathname !== "/api/timedtext" ||
+      url.username ||
+      url.password ||
+      url.searchParams.get("v") !== snapshot.videoId ||
+      url.searchParams.has("tlang")
+    ) {
+      throw new Error("Invalid YouTube caption URL.");
+    }
+    const defaults = {
+      xorb: "2",
+      xobt: "3",
+      xovt: "3",
+      ...(url.searchParams.has("c") ? {} : { c: "WEB", cplayer: "UNIPLAYER" }),
+    };
+    for (const [key, value] of Object.entries({ ...snapshot.clientParams, ...defaults })) {
+      if (
+        ["cbrand", "cbr", "cbrver", "cos", "cosver", "cplatform", "cver", "xorb", "xobt", "xovt", "c", "cplayer"].includes(key) &&
+        typeof value === "string" &&
+        value &&
+        !url.searchParams.has(key)
+      ) {
+        url.searchParams.set(key, value);
+      }
     }
     const candidates = [...(snapshot.observedUrls || []).slice().reverse(), ...(snapshot.audioUrls || [])];
     for (const value of candidates) {
       let candidate;
       try { candidate = new URL(value); } catch { continue; }
-      if (candidate.protocol !== "https:" || candidate.hostname !== "www.youtube.com" || candidate.pathname !== "/api/timedtext") continue;
+      if (candidate.protocol !== "https:" || !/^(?:www|m)\.youtube\.com$/i.test(candidate.hostname) || candidate.pathname !== "/api/timedtext") continue;
       if (candidate.searchParams.get("v") !== snapshot.videoId) continue;
       if (candidate.searchParams.get("lang") !== track.languageCode ||
         (candidate.searchParams.get("kind") || "") !== (track.kind || "") ||
@@ -91,16 +127,30 @@
     return url.href;
   }
 
-  function subtitleAtTime(chunks, time) {
-    let lo = 0, hi = chunks.length - 1;
+  function subtitleAtTime(cues, time) {
+    if (!Array.isArray(cues) || !cues.length) return null;
+    let lo = 0, hi = cues.length - 1;
     while (lo <= hi) {
       const middle = (lo + hi) >> 1;
-      const chunk = chunks[middle];
-      if (time < chunk.start) hi = middle - 1;
-      else if (time >= chunk.end) lo = middle + 1;
-      else return chunk.groups.find((group) => group.start <= time && time < group.end) || null;
+      const cue = cues[middle];
+      if (time < cue.start) hi = middle - 1;
+      else if (time >= cue.end) lo = middle + 1;
+      else return cue;
     }
     return null;
+  }
+
+  function nextSubtitleBoundaryMs(cues, time) {
+    if (!Array.isArray(cues) || !cues.length) return null;
+    let lo = 0, hi = cues.length - 1;
+    while (lo <= hi) {
+      const middle = (lo + hi) >> 1;
+      const cue = cues[middle];
+      if (time < cue.start) hi = middle - 1;
+      else if (time >= cue.end) lo = middle + 1;
+      else return cue.end;
+    }
+    return cues[lo]?.start ?? null;
   }
 
   function setSubtitleStatus(text, error = false) {
@@ -123,7 +173,7 @@
 
   function syncSubtitleTriggerDock(view = subtitleView) {
     if (!view) return;
-    const cc = findNativeCcButton(view.player);
+    const cc = view.mode === "shorts" ? null : findNativeCcButton(view.player);
     if (cc && cc.parentElement) {
       if (view.trigger.previousElementSibling !== cc) cc.after(view.trigger);
       view.trigger.dataset.docked = "control";
@@ -136,7 +186,7 @@
   function updateSubtitlePosition(view = subtitleView) {
     if (!view) return;
     const playerRect = view.player.getBoundingClientRect();
-    let bottom = 0;
+    let bottom = view.mode === "shorts" ? 72 : 0;
     for (const controls of view.player.querySelectorAll(YOUTUBE_BOTTOM_CONTROLS_SELECTOR)) {
       const rect = controls.getBoundingClientRect();
       if (rect.width < playerRect.width / 2 || rect.height <= 0 ||
@@ -183,38 +233,19 @@
     view.host.dataset.idle = String(!open && !view.status.textContent);
   }
 
-  function nextSubtitleBoundaryMs(chunks, time) {
-    if (!chunks.length) return null;
-    let lo = 0, hi = chunks.length - 1;
-    while (lo <= hi) {
-      const middle = (lo + hi) >> 1;
-      const chunk = chunks[middle];
-      if (time < chunk.start) hi = middle - 1;
-      else if (time >= chunk.end) lo = middle + 1;
-      else {
-        for (const group of chunk.groups) {
-          if (group.start > time) return group.start;
-          if (group.end > time) return group.end;
-        }
-        return chunks[middle + 1]?.start ?? null;
-      }
-    }
-    return chunks[lo]?.start ?? null;
-  }
-
   function renderSubtitles(session = subtitleSession) {
     if (!subtitleView || !session || session !== subtitleSession) return;
     clearTimeout(session.renderTimer);
     const ad = session.player.classList.contains("ad-showing") || session.player.classList.contains("ad-interrupting");
     const nowMs = session.video.currentTime * 1000;
-    const group = ad ? null : subtitleAtTime(session.chunks, nowMs);
-    if (subtitleView.source.textContent !== (group?.text || "")) subtitleView.source.textContent = group?.text || "";
-    if (subtitleView.translation.textContent !== (group?.translation || "")) subtitleView.translation.textContent = group?.translation || "";
-    subtitleView.source.hidden = session.preferences.translationOnly && !!group?.translation;
-    subtitleView.captions.hidden = !group;
+    const cue = ad ? null : subtitleAtTime(session.cues, nowMs);
+    if (subtitleView.source.textContent !== (cue?.text || "")) subtitleView.source.textContent = cue?.text || "";
+    if (subtitleView.translation.textContent !== (cue?.translation || "")) subtitleView.translation.textContent = cue?.translation || "";
+    subtitleView.source.hidden = session.preferences.translationOnly && !!cue?.translation;
+    subtitleView.captions.hidden = !cue;
     subtitleView.host.dataset.paused = String(Boolean(session.video.paused));
     if (!ad && session.video.paused === false && !session.video.ended) {
-      const nextMs = nextSubtitleBoundaryMs(session.chunks, nowMs);
+      const nextMs = nextSubtitleBoundaryMs(session.cues, nowMs);
       if (nextMs !== null) {
         const rate = Math.max(0.25, Number(session.video.playbackRate) || 1);
         const delay = Math.max(16, Math.min(1000, Math.ceil((nextMs - nowMs) / rate)));
@@ -223,10 +254,11 @@
     }
   }
 
-  function mountSubtitleView(player, video) {
+  function mountSubtitleView(player, video, mode = "watch") {
     const host = document.createElement("div");
     host.className = `${SCRIPT_PREFIX}__host`;
     host.dataset.touchTranslateUi = "";
+    host.dataset.mode = mode;
     host.dataset.idle = "true";
     host.dataset.paused = String(Boolean(video.paused));
     const toolbar = document.createElement("div");
@@ -277,11 +309,15 @@
         applySubtitlePreferences();
         if (key === "smart" && subtitleSession) resegmentYoutubeSubtitles();
         else if (key === "forceAi" && subtitleView?.preferences.enabled) restartYoutubeSubtitles();
+        else if (key === "smartContext" && subtitleSession && !subtitleSession.nativeBilingual) {
+          void refreshYoutubeSmartContext(subtitleSession);
+        }
       });
       label.append(text, input);
       controls.append(label);
     };
     preference("Smart segmentation", "smart", "checkbox");
+    preference("AI smart context", "smartContext", "checkbox");
     preference("Force AI translation", "forceAi", "checkbox");
     preference("Translation only", "translationOnly", "checkbox");
     preference("Text size", "fontSize", "range", 14, 36);
@@ -375,7 +411,7 @@
     player.append(host);
     const position = player.style.position;
     if (getComputedStyle(player).position === "static") player.style.position = "relative";
-    subtitleView = { host, toolbar, player, video, trigger, toggle, controls, retry, status, captions, source, translation, preferences, position, cleanup() {
+    subtitleView = { host, toolbar, player, video, mode, trigger, toggle, controls, retry, status, captions, source, translation, preferences, position, cleanup() {
       clearTimeout(autohideTimer);
       clearTimeout(subtitleView.controlsTimer);
       clearTimeout(subtitleView.errorTimer);
