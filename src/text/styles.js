@@ -9,10 +9,10 @@
         max-height: none !important;
         -webkit-line-clamp: unset !important;
         overflow: visible !important;
-        opacity: 0.78 !important;
-        margin-block-start: 0.54em !important;
-        padding-inline-start: 0.42em !important;
-        border-inline-start: 1px solid rgba(127, 127, 127, 0.48) !important;
+        opacity: 0.8 !important;
+        margin-block-start: 0.52em !important;
+        padding-inline-start: 0.56em !important;
+        border-inline-start: 2px solid rgba(127, 127, 127, 0.38) !important;
         pointer-events: auto !important;
         transition: opacity 180ms ease-out !important;
       }
@@ -182,66 +182,71 @@
         display: inline-flex !important;
         align-items: center !important;
         gap: 6px !important;
-        padding: 5px 6px 5px 12px !important;
-        border: 1px solid rgba(255, 255, 255, 0.16) !important;
+        padding: 5px 6px 5px 11px !important;
+        border: 1px solid rgba(255, 255, 255, 0.12) !important;
         border-radius: 999px !important;
         box-sizing: border-box !important;
-        background: rgba(22, 22, 24, 0.86) !important;
-        color: #fff !important;
-        font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, sans-serif !important;
+        background: rgba(16, 16, 20, 0.92) !important;
+        color: #f3f3f5 !important;
+        font: 500 12px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "PingFang SC", sans-serif !important;
+        font-variant-numeric: tabular-nums !important;
         letter-spacing: 0 !important;
-        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28) !important;
-        -webkit-backdrop-filter: blur(14px) saturate(180%) !important;
-        backdrop-filter: blur(14px) saturate(180%) !important;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45) !important;
+        -webkit-backdrop-filter: blur(14px) saturate(160%) !important;
+        backdrop-filter: blur(14px) saturate(160%) !important;
         pointer-events: auto !important;
       }
-      .${PILL_CLASS} > span {
+      .${SCRIPT_PREFIX}__pill-status {
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 7px !important;
         white-space: nowrap !important;
-        color: rgba(255, 255, 255, 0.86) !important;
+        color: rgba(243, 243, 245, 0.9) !important;
+        padding-inline-end: 2px !important;
+      }
+      .${SCRIPT_PREFIX}__pill-status [data-role="dot"][data-busy="true"] {
+        animation: touch-translate-pill-pulse 1s ease-in-out infinite alternate !important;
       }
       .${PILL_CLASS} > button {
         -webkit-appearance: none !important;
         appearance: none !important;
-        min-width: 34px !important;
-        min-height: 34px !important;
+        min-width: 32px !important;
+        min-height: 32px !important;
         margin: 0 !important;
         padding: 0 10px !important;
-        border: 1px solid rgba(255, 255, 255, 0.2) !important;
+        border: 1px solid rgba(255, 255, 255, 0.12) !important;
         border-radius: 999px !important;
-        background: rgba(255, 255, 255, 0.12) !important;
-        color: #fff !important;
-        font: 600 12px/1 -apple-system, BlinkMacSystemFont, sans-serif !important;
+        background: rgba(255, 255, 255, 0.09) !important;
+        color: #f3f3f5 !important;
+        font: 500 12px/1 -apple-system, BlinkMacSystemFont, sans-serif !important;
         cursor: pointer !important;
         touch-action: manipulation !important;
+        transition: background 140ms ease, border-color 140ms ease !important;
       }
-      .${PILL_CLASS} > button[aria-pressed="true"] {
-        border-color: #0a84ff !important;
-        background: #0a84ff !important;
-        color: #fff !important;
+      .${PILL_CLASS} > button:hover {
+        background: rgba(255, 255, 255, 0.18) !important;
+      }
+      .${PILL_CLASS} > button[data-action="mode"][aria-pressed="true"] {
+        border-color: rgba(255, 255, 255, 0.24) !important;
+        background: rgba(255, 255, 255, 0.2) !important;
+        color: #ffffff !important;
+      }
+      .${PILL_CLASS} > button[data-action="context"][aria-pressed="true"] {
+        border-color: #ff2a55 !important;
+        background: #ff0033 !important;
+        color: #ffffff !important;
       }
       .${PILL_CLASS} > button[data-action="stop"] {
-        min-width: 34px !important;
+        min-width: 32px !important;
         padding: 0 !important;
+        background: rgba(255, 255, 255, 0.06) !important;
       }
       html[data-touch-translate-pill-active="true"] .${TOAST_CLASS} {
-        bottom: max(70px, calc(env(safe-area-inset-bottom, 0px) + 66px)) !important;
+        bottom: max(68px, calc(env(safe-area-inset-bottom, 0px) + 64px)) !important;
       }
-      .${SETTINGS_DIALOG_CLASS} label[data-checkbox="true"] {
-        display: flex !important;
-        align-items: center !important;
-        justify-content: space-between !important;
-        min-height: 44px !important;
-        gap: 12px !important;
-      }
-      .${SETTINGS_DIALOG_CLASS} input[type="checkbox"] {
-        -webkit-appearance: checkbox !important;
-        appearance: checkbox !important;
-        width: 22px !important;
-        height: 22px !important;
-        min-height: 22px !important;
-        padding: 0 !important;
-        flex: 0 0 auto !important;
-        accent-color: #2878d0 !important;
+      @keyframes touch-translate-pill-pulse {
+        from { opacity: 0.45; transform: scale(0.85); }
+        to { opacity: 1; transform: scale(1.1); }
       }
       @keyframes touch-translate-breathe {
         from { opacity: 0.44; transform: scale(0.7); }

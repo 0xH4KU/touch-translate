@@ -7,15 +7,20 @@
 
   function contextHashFor(context) {
     if (!context?.smartContext) return "";
-    const parts = [context.title || "", context.summary || context.description || ""].filter(Boolean);
+    const parts = [
+      context.summary || context.description || "",
+      context.heading || "",
+      context.before || "",
+      context.after || "",
+    ].filter(Boolean);
     return parts.length ? hashString64(parts.join("\u0000")) : "";
   }
 
   function hashCacheKey(text, settings, contextKey = "") {
     if (contextKey) {
-      return translationCacheKey(`${contextKey}\u0000${text}`, settings, "prompt-v7");
+      return translationCacheKey(`${contextKey}\u0000${text}`, settings, "prompt-v9");
     }
-    return translationCacheKey(text, settings, "prompt-v6");
+    return translationCacheKey(text, settings, "prompt-v8");
   }
 
   function splitOversizedText(text, maxChars = BATCH_MAX_CHARS) {
@@ -296,7 +301,6 @@
   }
 
   function extractWebPageContext() {
-    const title = normalizeText(document.title || "");
     const description = normalizeText(
       document
         .querySelector?.('meta[name="description"], meta[property="og:description"]')
@@ -306,16 +310,17 @@
       ...(document.querySelectorAll?.("article, main, [role='main']") || []),
     ].filter((el) => typeof isVisible === "function" ? isVisible(el) : true);
     const root = candidates[0] || document.body || document.documentElement;
-    if (!root) return { title, description, content: "" };
+    if (!root) return { description, content: "" };
 
+    const proseLimit = Math.round(SUMMARY_CONTENT_LIMIT * 0.72);
     const chunks = [];
     let total = 0;
     const collect = (node) => {
-      if (total >= SUMMARY_CONTENT_LIMIT || !node) return;
+      if (total >= proseLimit || !node) return;
       if (node.nodeType === 3) {
         const val = normalizeText(node.nodeValue);
         if (val) {
-          const remaining = SUMMARY_CONTENT_LIMIT - total;
+          const remaining = proseLimit - total;
           const slice = val.slice(0, remaining);
           chunks.push(slice);
           total += slice.length + 1;
@@ -331,7 +336,7 @@
         if (node.hasAttribute?.(SWAPPED_ATTR)) {
           const state = swappedStates.get(node);
           if (state?.sourceText) {
-            const remaining = SUMMARY_CONTENT_LIMIT - total;
+            const remaining = proseLimit - total;
             const slice = state.sourceText.slice(0, remaining);
             chunks.push(slice);
             total += slice.length + 1;
@@ -351,14 +356,37 @@
       }
       for (const child of node.childNodes || node.children || []) {
         collect(child);
-        if (total >= SUMMARY_CONTENT_LIMIT) break;
+        if (total >= proseLimit) break;
       }
     };
     collect(root);
+
+    const prose = chunks.join(" ").slice(0, proseLimit).trim();
+    const headingBudget = Math.max(0, SUMMARY_CONTENT_LIMIT - prose.length - 12);
+    const headings = [];
+    let headingChars = 0;
+    if (headingBudget > 40) {
+      for (const h of root.querySelectorAll?.("h1, h2, h3") || []) {
+        if (typeof isVisible === "function" && !isVisible(h)) continue;
+        const text = normalizeText(h.innerText ?? h.textContent);
+        if (!text || prose.includes(text) || headings.includes(text)) continue;
+        if (headingChars + text.length + 3 > headingBudget) break;
+        headings.push(text);
+        headingChars += text.length + 3;
+      }
+    }
+    const content = [
+      prose,
+      headings.length ? `Sections: ${headings.join(" | ")}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, SUMMARY_CONTENT_LIMIT)
+      .trim();
+
     return {
-      title,
       description,
-      content: chunks.join(" ").slice(0, SUMMARY_CONTENT_LIMIT).trim(),
+      content,
     };
   }
 
@@ -382,14 +410,15 @@
     GM_setValue(SUMMARY_CACHE_KEY, cache);
   }
 
-  function requestWebPageSummary(title, content, settings) {
+  function requestWebPageSummary(content, settings) {
     const systemPrompt =
-      "Summarize the following webpage content in 2-3 concise sentences. Focus on the main topic, domain, key entities, and tone so a translator can keep terminology consistent. Return JSON {\"summary\":\"...\"}.";
-    const userContent = `Title: ${title || "(untitled)"}\n\nContent:\n${content}`;
+      "Summarize the topic, domain, key proper nouns/terminology, and tone of this excerpt in ONE concise sentence (max 45 words) to guide translation. Return JSON {\"summary\":\"...\"}.";
+    const userContent = String(content || "").slice(0, SUMMARY_CONTENT_LIMIT).trim();
     return sendProviderRequest(settings, {
       expectedFormat: '{"summary":"..."}',
       schemaName: "webpage_summary",
       allowGenericSchemaFallback: true,
+      thinkingLevelOverride: "minimal",
       systemPrompt,
       userContent,
       geminiParts: [{ text: userContent }],
@@ -415,15 +444,36 @@
     });
   }
 
+  function getCachedWebPageSummary(settings) {
+    const context = extractWebPageContext();
+    if (!context.content || context.content.length < 80) {
+      return context.description || "";
+    }
+    const cacheKey = translationCacheKey(
+      context.content,
+      settings,
+      "web-summary-v2",
+    );
+    if (summaryMemoryCache.has(cacheKey)) {
+      return summaryMemoryCache.get(cacheKey);
+    }
+    const stored = loadSummaryCache()[cacheKey];
+    if (typeof stored?.summary === "string" && stored.summary) {
+      summaryMemoryCache.set(cacheKey, stored.summary);
+      return stored.summary;
+    }
+    return "";
+  }
+
   async function getOrCreateWebPageSummary(settings, signal) {
     const context = extractWebPageContext();
     if (!context.content || context.content.length < 80) {
       return { ...context, summary: context.description || "", smartContext: true };
     }
     const cacheKey = translationCacheKey(
-      `${context.title}\u0000${context.content}`,
+      context.content,
       settings,
-      "web-summary-v1",
+      "web-summary-v2",
     );
     if (summaryMemoryCache.has(cacheKey)) {
       return { ...context, summary: summaryMemoryCache.get(cacheKey), smartContext: true };
@@ -436,7 +486,7 @@
 
     let pending = pendingSummaries.get(cacheKey);
     if (!pending) {
-      const req = requestWebPageSummary(context.title, context.content, settings);
+      const req = requestWebPageSummary(context.content, settings);
       pending = req.promise
         .then((summary) => {
           if (summary) {
@@ -474,15 +524,27 @@
   function requestTranslations(texts, settings, context = null) {
     const hasInlineTags = texts.some((text) => /<\d+>/.test(text));
     const hasAtoms = texts.some((text) => /⟪\d+⟫/.test(text));
-    const hasSmartContext = Boolean(
-      context?.smartContext &&
-        (context.title || context.summary || context.description),
-    );
+    const contextLines = context?.smartContext
+      ? [
+          context.summary
+            ? `Topic: ${context.summary}`
+            : context.description
+              ? `Topic: ${context.description}`
+              : "",
+          context.heading ? `Section: ${context.heading}` : "",
+          context.before ? `Before: ${context.before}` : "",
+          context.after ? `After: ${context.after}` : "",
+        ].filter(Boolean)
+      : [];
+    const hasSmartContext = contextLines.length > 0;
+
     const systemPromptParts = [
       translationRulesFor(settings.targetLanguage),
       `Translate every input string completely into ${settings.targetLanguage}, including foreign-language parts in mixed-language blocks and converting script variants (such as Simplified Chinese to zh-TW).`,
-      "Each input string is a complete text block. Read the whole block before translating; use neighboring blocks only for terminology and pronoun consistency.",
-      "Preserve paragraph breaks and line breaks within each block. Keep content in its original array slot; never merge, split, or move content between slots.",
+      texts.length > 1
+        ? "Read all strings in the input array together as a coherent sequence from the same page so terminology, names, pronouns, and tone stay consistent across slots, while strictly keeping each result in its original 1-to-1 slot."
+        : "Read the whole block before translating so terminology, pronouns, and register stay consistent.",
+      "Preserve paragraph breaks and line breaks within each block. Never merge, split, or move content between array slots.",
     ];
     if (hasInlineTags) {
       systemPromptParts.push(
@@ -500,28 +562,21 @@
       );
     }
     if (hasSmartContext) {
-      const meta = [
-        context.title ? `Webpage title: ${context.title}` : "",
-        context.summary
-          ? `Webpage summary: ${context.summary}`
-          : context.description
-            ? `Webpage description: ${context.description}`
-            : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
       systemPromptParts.push(
-        `Document context (use silently only to resolve ambiguity, terminology, pronouns, and register; never translate or mention it): ${meta}`,
+        "A read-only [Context] section is provided solely to resolve ambiguity, terminology, pronouns, and register; never translate, repeat, or mention it.",
       );
     }
     systemPromptParts.push(
       'Return a JSON object with a "translations" array in the same order and length as the input array.',
     );
     const systemPrompt = systemPromptParts.join(" ");
-    const userPrompt = [
-      `Translate the following web page content into ${settings.targetLanguage}:`,
-      JSON.stringify(texts),
-    ].join("\n\n");
+    const userParts = [];
+    if (hasSmartContext) {
+      userParts.push(`[Context - read-only, do not translate]\n${contextLines.join("\n")}`);
+    }
+    userParts.push(`Translate the following web page content into ${settings.targetLanguage}:`);
+    userParts.push(JSON.stringify(texts));
+    const userPrompt = userParts.join("\n\n");
     return sendProviderRequest(settings, {
       schemaName: "translation_batch",
       systemPrompt,

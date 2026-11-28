@@ -9,7 +9,7 @@ export async function runBrowserChecks(textSource, imageSource, youtubeSource) {
   const requests = [], menus = [];
   const capture = (source, kind, functions) => source.replace("  // Test interface", `  globalThis.browser${kind} = { ${functions} };\n  // Test interface`);
   textSource = capture(textSource, "Text", "translateElements, cancelJob, readySettings, configureSettings, parseImportedSettings, startPageTranslation, getPageTask: () => pageTask");
-  imageSource = capture(imageSource, "Image", "translateImage, openImageViewer, closeImageViewer, ensureImageOverlay, readySettings, configureSettings");
+  imageSource = capture(imageSource, "Image", "translateImage, openImageViewer, closeImageViewer, ensureImageOverlay, readySettings, configureSettings, configureOcrSettings");
   youtubeSource = capture(youtubeSource, "Youtube", "readySettings, configureSettings");
   const load = (kind, source) => new Function(
     "GM_getValue", "GM_setValue", "GM_deleteValue", "GM_registerMenuCommand", "GM_setClipboard", "GM_xmlhttpRequest", "GM_info", "GM_addElement", source,
@@ -124,9 +124,11 @@ export async function runBrowserChecks(textSource, imageSource, youtubeSource) {
     assert(!t.getPageTask(), "A four-finger tap inside the viewer must not start page translation");
   });
 
-  await check("Single-region navigation is hidden by actual CSS", async () => {
+  await check("Single-region navigation is hidden by actual CSS and Copy button works", async () => {
     const header = document.querySelector(".touch-image-translate__viewer [data-sheet-header]");
     assert(header.hidden && getComputedStyle(header).display === "none", "A hidden single-region header must not be visible");
+    const copyBtn = document.querySelector('.touch-image-translate__viewer [data-action="copy-region"]');
+    assert(copyBtn && !copyBtn.disabled, "Copy button must be enabled for active region");
     im.closeImageViewer();
   });
 
@@ -175,6 +177,15 @@ export async function runBrowserChecks(textSource, imageSource, youtubeSource) {
     assert(stores.text["settings-v1"].thinkingLevel === "high", "Saving settings must update thinking level");
     assert(stores.image["settings-v1"].model === "browser-model", "Saving text settings must not change image settings");
     stores.text["settings-v1"] = saved;
+
+    // Image settings dialog exposes API and OCR tabs
+    const ocrPending = im.configureOcrSettings();
+    const imgDialog = document.querySelector(".touch-image-translate__settings");
+    assert(imgDialog.querySelector('[data-tab="ocr"]')?.getAttribute("aria-selected") === "true", "Configure OCR must open on the OCR tab");
+    imgDialog.querySelector('[data-tab="api"]').click();
+    assert(imgDialog.querySelector('[data-tab="api"]')?.getAttribute("aria-selected") === "true", "Clicking API tab must switch panes");
+    imgDialog.close();
+    await ocrPending;
   });
 
   await check("Page translation observes real content, renders active pill, switches modes, and skips suite UI", async () => {

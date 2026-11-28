@@ -1,6 +1,3 @@
-  const VIDEO_SUMMARY_MEM = new Map();
-  const PENDING_VIDEO_SUMMARIES = new Map();
-
   const SUBTITLE_PAUSE_WORDS = new Set([
     "actually", "also", "although", "and", "anyway", "as", "basically",
     "because", "but", "eventually", "frankly", "honestly", "hopefully",
@@ -713,93 +710,6 @@
     });
   }
 
-  function loadVideoSummaryCache() {
-    if (typeof GM_getValue !== "function") return {};
-    const saved = GM_getValue(SUMMARY_CACHE_KEY, {});
-    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-  }
-
-  function saveVideoSummaryCache(key, summary) {
-    if (typeof GM_setValue !== "function" || !summary) return;
-    const cache = loadVideoSummaryCache();
-    cache[key] = { summary, at: Date.now() };
-    const keys = Object.keys(cache);
-    if (keys.length > SUMMARY_CACHE_LIMIT) {
-      keys
-        .sort((a, b) => (cache[a]?.at || 0) - (cache[b]?.at || 0))
-        .slice(0, keys.length - SUMMARY_CACHE_LIMIT)
-        .forEach((oldKey) => delete cache[oldKey]);
-    }
-    GM_setValue(SUMMARY_CACHE_KEY, cache);
-  }
-
-  function requestVideoSummary(title, transcript, settings) {
-    const excerpt = String(transcript || "").slice(0, VIDEO_SUMMARY_MAX_CHARS).trim();
-    const systemPrompt =
-      "Summarize the following video transcript in 2-3 concise sentences. Capture the main topic, domain, key proper nouns, and speaker tone to guide subtitle translation. Return JSON {\"summary\":\"...\"}.";
-    const userContent = `Video title: ${title || "(untitled)"}\n\nTranscript:\n${excerpt}`;
-    return sendProviderRequest(settings, {
-      expectedFormat: '{"summary":"..."}',
-      schemaName: "youtube_summary",
-      allowGenericSchemaFallback: true,
-      systemPrompt,
-      userContent,
-      geminiParts: [{ text: userContent }],
-      parseResponse: (raw) => {
-        const cleaned = String(raw || "")
-          .trim()
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/\s*```$/, "");
-        if (!cleaned) return "";
-        try {
-          return normalizeText(JSON.parse(cleaned)?.summary || "");
-        } catch {
-          return normalizeText(cleaned);
-        }
-      },
-      schema: {
-        type: "object",
-        properties: { summary: { type: "string" } },
-        required: ["summary"],
-        additionalProperties: false,
-      },
-    });
-  }
-
-  async function getOrCreateVideoSummary(title, rawFragments, settings, signal) {
-    const transcript = joinCaptionText(rawFragments || []).slice(0, VIDEO_SUMMARY_MAX_CHARS).trim();
-    if (transcript.length < 100) return "";
-    const cacheKey = translationCacheKey(`${title || ""}\u0000${transcript}`, settings, "yt-summary-v1");
-    if (VIDEO_SUMMARY_MEM.has(cacheKey)) return VIDEO_SUMMARY_MEM.get(cacheKey);
-    const stored = loadVideoSummaryCache()[cacheKey];
-    if (typeof stored?.summary === "string" && stored.summary) {
-      VIDEO_SUMMARY_MEM.set(cacheKey, stored.summary);
-      return stored.summary;
-    }
-    let pending = PENDING_VIDEO_SUMMARIES.get(cacheKey);
-    if (!pending) {
-      const req = requestVideoSummary(title, transcript, settings);
-      pending = req.promise
-        .then((summary) => {
-          if (summary) {
-            VIDEO_SUMMARY_MEM.set(cacheKey, summary);
-            saveVideoSummaryCache(cacheKey, summary);
-          }
-          return summary || "";
-        })
-        .catch((error) => {
-          if (error?.name === "AbortError") throw error;
-          return "";
-        })
-        .finally(() => {
-          PENDING_VIDEO_SUMMARIES.delete(cacheKey);
-        });
-      PENDING_VIDEO_SUMMARIES.set(cacheKey, pending);
-      if (signal) signal.addEventListener("abort", () => req.abort(), { once: true });
-    }
-    return pending;
-  }
-
   function parseSubtitleTranslations(content, expectedLength) {
     const raw = String(content || "")
       .trim()
@@ -844,12 +754,8 @@
     return normalized;
   }
 
-  function subtitleCueCacheKey(text, settings, contextKey = "") {
-    return translationCacheKey(
-      contextKey ? `${contextKey}\u0000${text}` : text,
-      settings,
-      "youtube-cue-v5",
-    );
+  function subtitleCueCacheKey(text, settings) {
+    return translationCacheKey(text, settings, "youtube-cue-v6");
   }
 
   function requestSubtitleTranslation(input, settings) {
@@ -858,13 +764,10 @@
       : (input?.cues || []).map((item) => (typeof item === "string" ? item : item?.text || ""));
     const contextBefore = (!Array.isArray(input) && input?.contextBefore) || [];
     const contextAfter = (!Array.isArray(input) && input?.contextAfter) || [];
-    const smartContext = Boolean(!Array.isArray(input) && input?.smartContext);
-    const videoTitle = smartContext ? input?.videoTitle || "" : "";
-    const videoSummary = smartContext ? input?.videoSummary || "" : "";
 
     const systemParts = [
       `You are a professional native ${settings.targetLanguage} subtitle translator.`,
-      `Follow idiomatic regional phrasing and script (${settings.targetLanguage}; zh-TW means idiomatic Taiwan Traditional Chinese).`,
+      `Use natural spoken rhythm and idiomatic ${settings.targetLanguage} phrasing (zh-TW means idiomatic Taiwan Traditional Chinese). Avoid stiff word-for-word literal translations.`,
       "Rules:",
       "1. Output only the JSON translations array matching the exact input length and 1-to-1 slot order.",
       "2. Keep subtitle timing alignment natural by matching each segment's own boundaries and spoken flow.",
@@ -876,15 +779,6 @@
       systemParts.push(
         "contextBefore and contextAfter are read-only neighboring lines for pronoun/term continuity; never translate or include them in \"translations\".",
       );
-    }
-    if (smartContext && (videoTitle || videoSummary)) {
-      const meta = [
-        videoTitle ? `Video title: ${videoTitle}` : "",
-        videoSummary ? `Video summary: ${videoSummary}` : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
-      systemParts.push(`Video metadata for context awareness: ${meta}`);
     }
     systemParts.push('Return JSON: {"translations":["..."]}.');
 

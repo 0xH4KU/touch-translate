@@ -133,10 +133,13 @@
     return error;
   }
 
-  function generationConfigFor(settings) {
+  function generationConfigFor(settings, thinkingLevelOverride = "") {
+    const level = THINKING_LEVELS.includes(thinkingLevelOverride)
+      ? thinkingLevelOverride
+      : thinkingLevelFor(settings);
     return {
       responseMimeType: "application/json",
-      thinkingConfig: { thinkingLevel: thinkingLevelFor(settings) },
+      thinkingConfig: { thinkingLevel: level },
     };
   }
 
@@ -180,11 +183,15 @@
     userContent,
     allowGenericSchemaFallback = false,
     retryInvalidOutput = false,
+    thinkingLevelOverride = "",
   }) {
     const nativeGemini = settings.apiFormat === "gemini-native";
     const url = new URL(endpointFor(settings.baseURL, settings.model, settings.apiFormat));
+    const effectiveThinkingLevel = THINKING_LEVELS.includes(thinkingLevelOverride)
+      ? thinkingLevelOverride
+      : thinkingLevelFor(settings);
     const modelKey = `${nativeGemini}\u0000${settings.baseURL}\u0000${settings.model}\u0000${schemaName}`;
-    const thinkingKey = `${nativeGemini}\u0000${settings.baseURL}\u0000${settings.model}\u0000${thinkingLevelFor(settings)}`;
+    const thinkingKey = `${nativeGemini}\u0000${settings.baseURL}\u0000${settings.model}\u0000${effectiveThinkingLevel}`;
     const headers = { "Content-Type": "application/json" };
     if (!nativeGemini) headers.Authorization = `Bearer ${settings.apiKey}`;
     else if (/^(?:\/v1\/[^/]+\/[^/]+)?\/google-ai-studio\//.test(url.pathname)) {
@@ -193,7 +200,7 @@
 
     const buildPayload = (useSchema, useThinking = true) => {
       if (nativeGemini) {
-        const generationConfig = generationConfigFor(settings);
+        const generationConfig = generationConfigFor(settings, effectiveThinkingLevel);
         if (plainText) delete generationConfig.responseMimeType;
         else if (useSchema) generationConfig.responseJsonSchema = schema;
         if (!useThinking) delete generationConfig.thinkingConfig;
@@ -212,7 +219,7 @@
         model: settings.model,
         messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userContent }],
       };
-      if (useThinking) payload.reasoning_effort = thinkingLevelFor(settings);
+      if (useThinking) payload.reasoning_effort = effectiveThinkingLevel;
       if (useSchema) {
         payload.response_format = {
           type: "json_schema",

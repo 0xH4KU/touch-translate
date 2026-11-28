@@ -159,32 +159,6 @@
         ? currentTask.smartContext
         : prefs.smartContext;
 
-    let smartContext = null;
-    if (useSmartContext && typeof getOrCreateWebPageSummary === "function") {
-      try {
-        smartContext = await getOrCreateWebPageSummary(
-          settings,
-          currentTask.abortController?.signal,
-        );
-      } catch (error) {
-        if (error?.name === "AbortError") {
-          [...currentTask.jobs].forEach((job) => settleJob(job));
-          return;
-        }
-      }
-    }
-    if (currentTask.cancelled) {
-      [...currentTask.jobs].forEach((job) => settleJob(job));
-      return;
-    }
-    const requestContext = smartContext
-      ? { ...smartContext, smartContext: true, allowSentinel: Boolean(currentTask.autoPage) }
-      : currentTask.autoPage
-        ? { smartContext: false, allowSentinel: true }
-        : null;
-    const contextKey =
-      typeof contextHashFor === "function" ? contextHashFor(requestContext) : "";
-
     const expandedUnits = [];
     for (const item of elements) {
       if (item?.kind) {
@@ -211,6 +185,65 @@
       }
       expandedUnits.push({ kind: "element", element: item });
     }
+
+    let smartContext = null;
+    if (useSmartContext) {
+      if (!currentTask.autoPage) {
+        const localCtx =
+          typeof extractLocalBlockContext === "function"
+            ? extractLocalBlockContext(expandedUnits)
+            : { heading: "", before: "", after: "" };
+        if (localCtx.heading || localCtx.before || localCtx.after) {
+          smartContext = { ...localCtx, smartContext: true };
+        }
+      } else {
+        const cachedSummary =
+          currentTask.pageSummary ||
+          (typeof getCachedWebPageSummary === "function"
+            ? getCachedWebPageSummary(settings)
+            : "");
+        if (cachedSummary) currentTask.pageSummary = cachedSummary;
+        else if (
+          !currentTask.summaryStarted &&
+          typeof getOrCreateWebPageSummary === "function"
+        ) {
+          currentTask.summaryStarted = true;
+          void getOrCreateWebPageSummary(
+            settings,
+            currentTask.abortController?.signal,
+          )
+            .then((res) => {
+              if (res?.summary) currentTask.pageSummary = res.summary;
+            })
+            .catch(() => {});
+        }
+        const carryBefore = currentTask.lastBatchTail || "";
+        const localCtx =
+          !cachedSummary && typeof extractLocalBlockContext === "function"
+            ? extractLocalBlockContext(expandedUnits)
+            : { heading: "", before: "", after: "" };
+        if (cachedSummary || carryBefore || localCtx.heading || localCtx.before) {
+          smartContext = {
+            summary: cachedSummary || "",
+            heading: localCtx.heading || "",
+            before: carryBefore || localCtx.before || "",
+            after: localCtx.after || "",
+            smartContext: true,
+          };
+        }
+      }
+    }
+    if (currentTask.cancelled) {
+      [...currentTask.jobs].forEach((job) => settleJob(job));
+      return;
+    }
+    const requestContext = smartContext
+      ? { ...smartContext, smartContext: true, allowSentinel: Boolean(currentTask.autoPage) }
+      : currentTask.autoPage
+        ? { smartContext: false, allowSentinel: true }
+        : null;
+    const contextKey =
+      typeof contextHashFor === "function" ? contextHashFor(requestContext) : "";
 
     let cache = loadCache();
     const records = [];
@@ -519,6 +552,15 @@
           activeRequest.jobs.clear();
         }
         if (currentTask.cancelled) return;
+        if (currentTask.autoPage && activeBatch.length) {
+          const tailSource = activeBatch[activeBatch.length - 1]?.text || "";
+          if (tailSource) {
+            currentTask.lastBatchTail =
+              typeof trimContextTail === "function"
+                ? trimContextTail(tailSource, CARRY_CONTEXT_MAX_CHARS)
+                : tailSource.slice(-180);
+          }
+        }
         applyResolvedPairs(
           translations.map((rawTranslation, index) => [
             activeBatch[index],
@@ -736,17 +778,21 @@
   function updatePagePill(task, done = null, total = null) {
     const pill = task?.pill;
     if (!pill?.isConnected) return;
+    const dot = pill.querySelector('[data-role="dot"]');
     const status = pill.querySelector('[data-role="status"]');
     const modeBtn = pill.querySelector('[data-action="mode"]');
     const ctxBtn = pill.querySelector('[data-action="context"]');
+    const isBusy = done !== null && total !== null && done < total;
+    if (dot) {
+      dot.dataset.busy = String(isBusy);
+    }
     if (status) {
       const count = task.results?.size || 0;
-      status.textContent =
-        done !== null && total !== null && done < total
-          ? `譯 ${done}/${total}`
-          : count > 0
-            ? `已譯 ${count}`
-            : "翻譯中";
+      status.textContent = isBusy
+        ? `譯 ${done}/${total}`
+        : count > 0
+          ? `已譯 ${count}`
+          : "翻譯中";
     }
     if (modeBtn) {
       modeBtn.textContent = task.mode === "translationOnly" ? "譯文" : "雙語";
@@ -765,9 +811,16 @@
     pill.setAttribute("role", "region");
     pill.setAttribute("aria-label", "Touch Translate page controls");
 
+    const statusWrap = document.createElement("span");
+    statusWrap.className = `${SCRIPT_PREFIX}__pill-status`;
+    const dot = document.createElement("span");
+    dot.className = `${SCRIPT_PREFIX}__toast-dot`;
+    dot.dataset.role = "dot";
+    dot.setAttribute("aria-hidden", "true");
     const status = document.createElement("span");
     status.dataset.role = "status";
     status.textContent = "準備中";
+    statusWrap.append(dot, status);
 
     const modeBtn = document.createElement("button");
     modeBtn.type = "button";
@@ -787,7 +840,7 @@
     const ctxBtn = document.createElement("button");
     ctxBtn.type = "button";
     ctxBtn.dataset.action = "context";
-    ctxBtn.textContent = "AI";
+    ctxBtn.textContent = "上下文";
     ctxBtn.title = "Toggle AI Smart Context";
     ctxBtn.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -799,11 +852,14 @@
       updatePagePill(task);
       toast(
         task.smartContext
-          ? "AI Smart Context enabled (applies to new blocks)"
-          : "AI Smart Context disabled",
+          ? "Smart Context enabled (applies to new blocks)"
+          : "Smart Context disabled",
       );
-      if (task.smartContext && typeof getOrCreateWebPageSummary === "function") {
-        void getOrCreateWebPageSummary(task.settings, task.abortController?.signal).catch(() => {});
+      if (task.smartContext && !task.pageSummary && typeof getOrCreateWebPageSummary === "function") {
+        task.summaryStarted = true;
+        void getOrCreateWebPageSummary(task.settings, task.abortController?.signal)
+          .then((res) => { if (res?.summary) task.pageSummary = res.summary; })
+          .catch(() => {});
       }
     });
 
@@ -817,7 +873,7 @@
       stopPageTranslation(task, "Automatic page translation undone", true);
     });
 
-    pill.append(status, modeBtn, ctxBtn, stopBtn);
+    pill.append(statusWrap, modeBtn, ctxBtn, stopBtn);
     document.documentElement.dataset.touchTranslatePillActive = "true";
     document.documentElement.append(pill);
     task.pill = pill;
@@ -1030,7 +1086,14 @@
     pageTask = task;
     mountPagePill(task);
     if (task.smartContext && typeof getOrCreateWebPageSummary === "function") {
-      void getOrCreateWebPageSummary(settings, task.abortController?.signal).catch(() => {});
+      const cached = typeof getCachedWebPageSummary === "function" ? getCachedWebPageSummary(settings) : "";
+      if (cached) task.pageSummary = cached;
+      else {
+        task.summaryStarted = true;
+        void getOrCreateWebPageSummary(settings, task.abortController?.signal)
+          .then((res) => { if (res?.summary) task.pageSummary = res.summary; })
+          .catch(() => {});
+      }
     }
     const observedCount = await observePageBlocks(task);
     if (!observedCount && !task.cancelled) {

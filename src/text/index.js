@@ -6,24 +6,45 @@
     translateElements(elements).catch(reportError);
   }
 
-  function extraSettingsFields(field, inputs) {
+  function extraSettingsFields(_field, inputs) {
     const prefs = loadTextPreferences();
-    const modeLabel = field("Translation mode", "translationMode", "select", "", false);
-    for (const [value, text] of [
-      ["bilingual", "Bilingual (below original)"],
-      ["translationOnly", "Translation only (replace in place)"],
-    ]) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = text;
-      inputs.translationMode.append(option);
-    }
-    inputs.translationMode.value = prefs.mode;
+    const card = document.createElement("div");
+    card.className = `${SCRIPT_PREFIX}__card`;
 
-    const smartLabel = field("AI Smart Context (page summary)", "smartContext", "checkbox", "", false);
-    smartLabel.dataset.checkbox = "true";
-    inputs.smartContext.checked = prefs.smartContext;
-    return [modeLabel, smartLabel];
+    const cardTitle = document.createElement("div");
+    cardTitle.className = `${SCRIPT_PREFIX}__card-title`;
+    cardTitle.textContent = "Reading & Context";
+
+    const modeField = document.createElement("div");
+    modeField.className = `${SCRIPT_PREFIX}__field`;
+    const modeLabel = document.createElement("span");
+    modeLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    modeLabel.textContent = "Display mode";
+    const modeSeg = createSegmentedSelect(
+      "translationMode",
+      [
+        ["bilingual", "Bilingual"],
+        ["translationOnly", "Translation only"],
+      ],
+      prefs.mode,
+      { id: `${SCRIPT_PREFIX}-settings-translationMode` },
+    );
+    inputs.translationMode = modeSeg.select;
+    modeField.append(modeLabel, modeSeg.wrap);
+
+    const smartSwitch = createSwitchRow(
+      "AI Smart Context",
+      "smartContext",
+      prefs.smartContext,
+      {
+        id: `${SCRIPT_PREFIX}-settings-smartContext`,
+        hint: "Local neighbors on swipe; lightweight background summary on full-page",
+      },
+    );
+    inputs.smartContext = smartSwitch.input;
+
+    card.append(cardTitle, modeField, smartSwitch.row);
+    return [card];
   }
 
   function saveExtraSettings(data, inputs) {
@@ -83,6 +104,9 @@
       materializeVirtualParagraphSplits,
       restoreVirtualSplits,
       extractWebPageContext,
+      extractLocalBlockContext,
+      getCachedWebPageSummary,
+      requestWebPageSummary,
       getOrCreateWebPageSummary,
       splitOversizedText,
       loadTextPreferences,

@@ -157,33 +157,202 @@
     }
   }
 
-  function configureSettings() {
-    settingsPrompt ||= showSettingsDialog().finally(() => {
-      settingsPrompt = null;
-    });
+  function configureSettings(options = {}) {
+    if (settingsPrompt && options?.initialTab && typeof settingsPrompt.setTab === "function") {
+      settingsPrompt.setTab(options.initialTab);
+      return settingsPrompt;
+    }
+    if (!settingsPrompt) {
+      const promise = showSettingsDialog(options).finally(() => {
+        if (settingsPrompt === promise) settingsPrompt = null;
+      });
+      settingsPrompt = promise;
+    }
     return settingsPrompt;
   }
 
-  async function showSettingsDialog() {
+  function buildApiSettingsSection(current, { idPrefix = "settings" } = {}) {
+    const inputs = {};
+    const makeInputField = (labelText, name, type, value, required = true, placeholder = "") => {
+      const wrap = document.createElement("label");
+      wrap.className = `${SCRIPT_PREFIX}__field`;
+      const id = `${SCRIPT_PREFIX}-${idPrefix}-${name}`;
+      wrap.htmlFor = id;
+
+      const labelSpan = document.createElement("span");
+      labelSpan.className = `${SCRIPT_PREFIX}__sublabel`;
+      labelSpan.textContent = labelText;
+
+      const input = document.createElement("input");
+      input.id = id;
+      input.name = name;
+      input.type = type;
+      input.value = value;
+      input.required = required;
+      if (placeholder) input.placeholder = placeholder;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      if (name !== "targetLanguage") {
+        input.setAttribute("autocapitalize", "none");
+      }
+      inputs[name] = input;
+      const control = type === "password" ? createPasswordField(input) : input;
+      wrap.append(labelSpan, control);
+      return wrap;
+    };
+
+    const makeCard = (titleText) => {
+      const card = document.createElement("div");
+      card.className = `${SCRIPT_PREFIX}__card`;
+      if (titleText) {
+        const heading = document.createElement("div");
+        heading.className = `${SCRIPT_PREFIX}__card-title`;
+        heading.textContent = titleText;
+        card.append(heading);
+      }
+      return card;
+    };
+
+    // Card 1: Connection
+    const connCard = makeCard("API Connection");
+    const formatField = document.createElement("div");
+    formatField.className = `${SCRIPT_PREFIX}__field`;
+    const formatLabel = document.createElement("span");
+    formatLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    formatLabel.textContent = "API format";
+    const formatSeg = createSegmentedSelect(
+      "apiFormat",
+      [
+        ["chat-completions", "Chat Completions"],
+        ["gemini-native", "Gemini (native)"],
+      ],
+      current.apiFormat,
+      { id: `${SCRIPT_PREFIX}-${idPrefix}-apiFormat` },
+    );
+    inputs.apiFormat = formatSeg.select;
+    formatField.append(formatLabel, formatSeg.wrap);
+
+    const baseURL = makeInputField(
+      "Base URL",
+      "baseURL",
+      "url",
+      current.baseURL,
+      true,
+      "https://api.openai.com/v1",
+    );
+    const apiKey = makeInputField(
+      "API Key",
+      "apiKey",
+      "password",
+      "",
+      !current.apiKey,
+      current.apiKey ? "Leave blank to keep current key" : "Enter API key",
+    );
+    connCard.append(formatField, baseURL, apiKey);
+
+    // Card 2: Model & Language
+    const modelCard = makeCard("Model & Language");
+    const grid = document.createElement("div");
+    grid.className = `${SCRIPT_PREFIX}__grid-2`;
+    const model = makeInputField("Model", "model", "text", current.model, true, "gpt-4o-mini / gemini");
+    const targetLanguage = makeInputField(
+      "Target language",
+      "targetLanguage",
+      "text",
+      current.targetLanguage,
+      true,
+      "zh-TW",
+    );
+    grid.append(model, targetLanguage);
+
+    const thinkField = document.createElement("div");
+    thinkField.className = `${SCRIPT_PREFIX}__field`;
+    const thinkLabel = document.createElement("span");
+    thinkLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    thinkLabel.textContent = "Thinking level";
+    const thinkSeg = createSegmentedSelect(
+      "thinkingLevel",
+      [
+        ["minimal", "Minimal"],
+        ["low", "Low"],
+        ["medium", "Medium"],
+        ["high", "High"],
+      ],
+      current.thinkingLevel,
+      { id: `${SCRIPT_PREFIX}-${idPrefix}-thinkingLevel` },
+    );
+    inputs.thinkingLevel = thinkSeg.select;
+    thinkField.append(thinkLabel, thinkSeg.wrap);
+    modelCard.append(grid, thinkField);
+
+    const readValues = (data) =>
+      requireReadySettings(
+        cleanSettings(
+          {
+            apiFormat: data.get("apiFormat"),
+            baseURL: data.get("baseURL"),
+            model: data.get("model"),
+            targetLanguage: data.get("targetLanguage"),
+            thinkingLevel: data.get("thinkingLevel"),
+            apiKey: data.get("apiKey") || current.apiKey,
+          },
+          current,
+        ),
+      );
+
+    return {
+      cards: [connCard, modelCard],
+      inputs,
+      readValues,
+      syncSegmented: () => {
+        formatSeg.syncButtons();
+        thinkSeg.syncButtons();
+      },
+    };
+  }
+
+  async function showSettingsDialog(options = {}) {
     const current = loadSettings();
     const dialog = document.createElement("dialog");
     dialog.className = SETTINGS_DIALOG_CLASS;
     dialog.dataset.touchTranslateUi = "";
     dialog.setAttribute("aria-labelledby", `${SCRIPT_PREFIX}-settings-title`);
 
-    const form = document.createElement("form");
+    // Header
+    const header = document.createElement("div");
+    header.className = `${SCRIPT_PREFIX}__dialog-header`;
+    const topRow = document.createElement("div");
+    topRow.className = `${SCRIPT_PREFIX}__dialog-top`;
+    const brand = document.createElement("div");
+    brand.className = `${SCRIPT_PREFIX}__dialog-brand`;
     const title = document.createElement("h2");
     title.id = `${SCRIPT_PREFIX}-settings-title`;
-    title.textContent = `${SCRIPT_NAME} API settings`;
-    const inputs = {};
-    const field = (labelText, name, type, value, required = true) => {
-      const label = document.createElement("label");
-      const input = document.createElement(
-        type === "select" ? "select" : "input",
-      );
+    title.textContent = `${SCRIPT_NAME} Settings`;
+    brand.append(createSuiteBrandSvg(), title);
+
+    const closeIcon = document.createElement("button");
+    closeIcon.type = "button";
+    closeIcon.className = `${SCRIPT_PREFIX}__icon-close`;
+    closeIcon.setAttribute("aria-label", "Close settings");
+    closeIcon.textContent = "✕";
+    topRow.append(brand, closeIcon);
+    header.append(topRow);
+
+    const body = document.createElement("div");
+    body.className = `${SCRIPT_PREFIX}__dialog-body`;
+
+    const apiSection = buildApiSettingsSection(current, { idPrefix: "settings" });
+    const inputs = apiSection.inputs;
+
+    const legacyField = (labelText, name, type, value, required = true) => {
+      const wrap = document.createElement("label");
+      wrap.className = `${SCRIPT_PREFIX}__field`;
+      const input = document.createElement(type === "select" ? "select" : "input");
       const id = `${SCRIPT_PREFIX}-settings-${name}`;
-      label.htmlFor = id;
-      label.textContent = labelText;
+      wrap.htmlFor = id;
+      const span = document.createElement("span");
+      span.className = `${SCRIPT_PREFIX}__sublabel`;
+      span.textContent = labelText;
       input.id = id;
       input.name = name;
       if (type !== "select") input.type = type;
@@ -191,69 +360,23 @@
       input.required = required;
       input.autocomplete = "off";
       input.spellcheck = false;
-      if (name !== "targetLanguage") {
-        input.setAttribute("autocapitalize", "none");
-      }
-      label.append(input);
+      wrap.append(span, input);
       inputs[name] = input;
-      return label;
+      return wrap;
     };
 
-    const apiFormat = field("API format", "apiFormat", "select", "");
-    for (const [value, text] of [
-      ["chat-completions", "Chat Completions"],
-      ["gemini-native", "Gemini (native)"],
-    ]) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = text;
-      inputs.apiFormat.append(option);
-    }
-    inputs.apiFormat.value = current.apiFormat;
-
-    const baseURL = field("Base URL", "baseURL", "url", current.baseURL);
-    const model = field("Model", "model", "text", current.model);
-    const targetLanguage = field(
-      "Target language",
-      "targetLanguage",
-      "text",
-      current.targetLanguage,
-    );
-    const thinkingLevel = field("Thinking level", "thinkingLevel", "select", "");
-    for (const [value, text] of [
-      ["minimal", "Minimal"],
-      ["low", "Low"],
-      ["medium", "Medium"],
-      ["high", "High"],
-    ]) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = text;
-      inputs.thinkingLevel.append(option);
-    }
-    inputs.thinkingLevel.value = current.thinkingLevel;
-
-    const apiKey = field(
-      "API Key",
-      "apiKey",
-      "password",
-      "",
-      !current.apiKey,
-    );
-    if (current.apiKey) {
-      inputs.apiKey.placeholder = "Leave blank to keep current key";
-    }
-
+    const form = document.createElement("form");
     const extraNodes =
       typeof extraSettingsFields === "function"
-        ? extraSettingsFields(field, inputs, current) || []
+        ? extraSettingsFields(legacyField, inputs, current) || []
         : [];
 
-    const error = document.createElement("p");
-    error.dataset.error = "";
-    error.setAttribute("role", "alert");
-    error.hidden = true;
+    const apiError = document.createElement("p");
+    apiError.dataset.error = "";
+    apiError.setAttribute("role", "alert");
+    apiError.hidden = true;
     const actions = document.createElement("div");
+    actions.className = `${SCRIPT_PREFIX}__dialog-actions`;
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.textContent = "Cancel";
@@ -262,21 +385,64 @@
     save.dataset.action = "save";
     save.textContent = "Save";
     actions.append(cancel, save);
-    form.append(
-      title,
-      apiFormat,
-      baseURL,
-      model,
-      targetLanguage,
-      thinkingLevel,
-      apiKey,
-      ...extraNodes,
-      error,
-      actions,
-    );
-    dialog.append(form);
+    form.append(...apiSection.cards, ...extraNodes, apiError, actions);
+
+    const extraTabs =
+      typeof extraSettingsTabs === "function"
+        ? extraSettingsTabs({ closeDialog: () => closeDialog(), toast }) || []
+        : [];
+
+    let switchTab = null;
+    if (extraTabs.length) {
+      const tabBar = document.createElement("div");
+      tabBar.className = `${SCRIPT_PREFIX}__tabs`;
+      tabBar.setAttribute("role", "tablist");
+      tabBar.style.setProperty("--seg-cols", String(1 + extraTabs.length));
+
+      const panes = new Map();
+      const tabButtons = new Map();
+
+      const addTab = (id, label, paneNode) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `${SCRIPT_PREFIX}__tab-btn`;
+        btn.setAttribute("role", "tab");
+        btn.dataset.tab = id;
+        btn.textContent = label;
+        btn.addEventListener("click", () => switchTab(id));
+        tabButtons.set(id, btn);
+        panes.set(id, paneNode);
+        tabBar.append(btn);
+        body.append(paneNode);
+      };
+
+      switchTab = (activeId) => {
+        for (const [id, btn] of tabButtons.entries()) {
+          const isActive = id === activeId;
+          btn.classList?.toggle?.(`${SCRIPT_PREFIX}__active`, isActive);
+          btn.setAttribute("aria-selected", String(isActive));
+        }
+        for (const [id, pane] of panes.entries()) {
+          pane.hidden = id !== activeId;
+        }
+      };
+
+      addTab("api", "API", form);
+      for (const tab of extraTabs) {
+        const pane = tab.buildPane(() => closeDialog());
+        addTab(tab.id, tab.label, pane);
+      }
+      header.append(tabBar);
+      const initialTab = options?.initialTab && panes.has(options.initialTab) ? options.initialTab : "api";
+      switchTab(initialTab);
+    } else {
+      body.append(form);
+    }
+
+    dialog.append(header, body);
     (document.body || document.documentElement).append(dialog);
 
+    let closeDialog;
     return new Promise((resolve) => {
       let result = null;
       let finished = false;
@@ -286,29 +452,18 @@
         dialog.remove();
         resolve(result);
       };
-      const closeDialog = () => {
+      closeDialog = () => {
         if (typeof dialog.close === "function") dialog.close();
         else finish();
       };
       cancel.addEventListener("click", closeDialog);
+      closeIcon.addEventListener("click", closeDialog);
       dialog.addEventListener("close", finish, { once: true });
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         const data = new FormData(form);
         try {
-          result = requireReadySettings(
-            cleanSettings(
-              {
-                apiFormat: data.get("apiFormat"),
-                baseURL: data.get("baseURL"),
-                model: data.get("model"),
-                targetLanguage: data.get("targetLanguage"),
-                thinkingLevel: data.get("thinkingLevel"),
-                apiKey: data.get("apiKey") || current.apiKey,
-              },
-              current,
-            ),
-          );
+          result = apiSection.readValues(data);
           GM_setValue(SETTINGS_KEY, result);
           if (typeof saveExtraSettings === "function") {
             saveExtraSettings(data, inputs);
@@ -316,13 +471,18 @@
           closeDialog();
           toast("API settings saved");
         } catch (settingsError) {
-          error.textContent = errorMessageFor(settingsError);
-          error.hidden = false;
+          apiError.textContent = errorMessageFor(settingsError);
+          apiError.hidden = false;
         }
       });
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
-      (current.apiKey ? inputs.model : inputs.apiKey).focus();
+      if (options?.initialTab && options.initialTab !== "api") {
+        const activePane = body.querySelector("form:not([hidden]), div:not([hidden])");
+        activePane?.querySelector?.("input, select, button")?.focus?.();
+      } else {
+        (current.apiKey ? inputs.model : inputs.apiKey).focus();
+      }
     });
   }
 

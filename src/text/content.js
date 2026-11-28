@@ -1581,3 +1581,126 @@
       if (rec.node.parentNode) rec.node.data = rec.originalValue;
     }
   }
+
+  function trimContextTail(text, maxChars) {
+    const clean = normalizeText(text);
+    if (!clean || clean.length <= maxChars) return clean;
+    let slice = clean.slice(-maxChars);
+    const boundary = slice.search(/[.!?。！？\n]\s+|\s+/);
+    if (boundary > 0 && boundary < slice.length - 20) {
+      slice = slice.slice(boundary).trim();
+    }
+    return slice.trim();
+  }
+
+  function trimContextHead(text, maxChars) {
+    const clean = normalizeText(text);
+    if (!clean || clean.length <= maxChars) return clean;
+    const slice = clean.slice(0, maxChars);
+    const lastSpace = slice.lastIndexOf(" ");
+    if (lastSpace > maxChars * 0.6) {
+      return slice.slice(0, lastSpace).trim();
+    }
+    return slice.trim();
+  }
+
+  function extractLocalBlockContext(units, { excludeTexts = [] } = {}) {
+    const targetElements = new Set();
+    let anchorEl = null;
+    for (const item of units || []) {
+      const el = item?.element || item;
+      if (el && el.nodeType === 1) {
+        targetElements.add(el);
+        if (!anchorEl && el.isConnected !== false) anchorEl = el;
+      }
+    }
+    if (!anchorEl) return { heading: "", before: "", after: "" };
+
+    const container =
+      anchorEl.closest?.("article, main, [role='main'], [role='article'], section") ||
+      document.body ||
+      document.documentElement ||
+      anchorEl.parentElement;
+    if (!container) return { heading: "", before: "", after: "" };
+
+    const excludeSet = new Set(
+      (excludeTexts || []).map((t) => normalizeText(t)).filter(Boolean),
+    );
+    for (const el of targetElements) {
+      const t = normalizeText(sourceText(el));
+      if (t) excludeSet.add(t);
+    }
+
+    const entries = [];
+    let firstTargetIdx = -1;
+    let lastTargetIdx = -1;
+    const HEADING_SEL = "h1, h2, h3, h4, [role='heading']";
+
+    const scan = (node) => {
+      if (!node || (node.nodeType !== 1 && !node.tagName)) return;
+      if (targetElements.has(node)) {
+        const idx = entries.length;
+        entries.push({ target: true });
+        if (firstTargetIdx < 0) firstTargetIdx = idx;
+        lastTargetIdx = idx;
+        return;
+      }
+      if (isWalkBlockedElement(node, { pageMode: true })) return;
+      if (node.matches?.(HEADING_SEL)) {
+        const text = normalizeText(sourceText(node));
+        if (text) entries.push({ text, isHeading: true });
+        return;
+      }
+      const isCandidate =
+        node.matches?.(BLOCK_SELECTOR) ||
+        (isBlockBox(node) && !hasNestedTextBlock(node));
+      if (
+        isCandidate &&
+        !node.querySelector?.(BLOCK_SELECTOR) &&
+        !hasNestedTextBlock(node)
+      ) {
+        const text = normalizeText(sourceText(node));
+        if (text) entries.push({ text, isHeading: false });
+        return;
+      }
+      for (const child of node.children || []) {
+        scan(child);
+      }
+    };
+    scan(container);
+
+    if (firstTargetIdx < 0) return { heading: "", before: "", after: "" };
+
+    const beforeParts = [];
+    let heading = "";
+    for (let i = firstTargetIdx - 1; i >= 0 && i >= firstTargetIdx - 32; i--) {
+      const item = entries[i];
+      if (!item || item.target) continue;
+      if (item.isHeading) {
+        if (!heading && !excludeSet.has(item.text)) {
+          heading = trimContextHead(item.text, LOCAL_CONTEXT_HEADING_CHARS);
+        }
+        continue;
+      }
+      if (beforeParts.length < 2 && !excludeSet.has(item.text)) {
+        beforeParts.unshift(item.text);
+      }
+      if (beforeParts.length >= 2 && heading) break;
+    }
+
+    let after = "";
+    for (let i = lastTargetIdx + 1; i < entries.length && i <= lastTargetIdx + 8; i++) {
+      const item = entries[i];
+      if (!item || item.target || item.isHeading) continue;
+      if (!excludeSet.has(item.text)) {
+        after = trimContextHead(item.text, LOCAL_CONTEXT_AFTER_CHARS);
+        break;
+      }
+    }
+
+    const before = trimContextTail(beforeParts.join(" "), LOCAL_CONTEXT_BEFORE_CHARS);
+    if (heading && (before.includes(heading) || excludeSet.has(heading))) {
+      heading = "";
+    }
+    return { heading, before, after };
+  }

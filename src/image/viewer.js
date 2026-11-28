@@ -38,16 +38,23 @@
     const topBar = document.createElement("div");
     topBar.className = IMAGE_VIEWER_BAR_CLASS;
 
+    const counterWrap = document.createElement("div");
+    counterWrap.className = `${SCRIPT_PREFIX}__viewer-status`;
+    const statusDot = document.createElement("span");
+    statusDot.className = `${SCRIPT_PREFIX}__toast-dot`;
+    statusDot.setAttribute?.("aria-hidden", "true");
     const counter = document.createElement("span");
     counter.dataset.viewerCounter = "";
-    counter.textContent = `Region 1 / ${regions.length}`;
+    counter.textContent = `1 / ${regions.length}`;
+    counterWrap.append(statusDot, counter);
 
     const barActions = document.createElement("div");
 
     const togglePinsBtn = document.createElement("button");
     togglePinsBtn.type = "button";
     togglePinsBtn.dataset.action = "toggle-pins";
-    togglePinsBtn.textContent = "Hide pins";
+    togglePinsBtn.setAttribute?.("aria-pressed", "true");
+    togglePinsBtn.textContent = "Pins";
 
     const resetZoomBtn = document.createElement("button");
     resetZoomBtn.type = "button";
@@ -64,10 +71,10 @@
     closeBtn.type = "button";
     closeBtn.dataset.action = "close";
     closeBtn.setAttribute("aria-label", "Close viewer");
-    closeBtn.textContent = "Close";
+    closeBtn.textContent = "✕";
 
     barActions.append(togglePinsBtn, resetZoomBtn, clearBtn, closeBtn);
-    topBar.append(counter, barActions);
+    topBar.append(counterWrap, barActions);
 
     // Zoom & pan stage
     const stage = document.createElement("div");
@@ -89,6 +96,10 @@
     const sheet = document.createElement("div");
     sheet.className = IMAGE_VIEWER_SHEET_CLASS;
 
+    const sheetHandle = document.createElement("div");
+    sheetHandle.className = `${SCRIPT_PREFIX}__sheet-handle`;
+    sheetHandle.setAttribute?.("aria-hidden", "true");
+
     const sheetHeader = document.createElement("div");
     sheetHeader.dataset.sheetHeader = "";
 
@@ -97,13 +108,13 @@
     prevBtn.type = "button";
     prevBtn.dataset.action = "prev-region";
     prevBtn.setAttribute("aria-label", "Previous region");
-    prevBtn.textContent = "Prev";
+    prevBtn.textContent = "‹ Prev";
 
     const nextBtn = document.createElement("button");
     nextBtn.type = "button";
     nextBtn.dataset.action = "next-region";
     nextBtn.setAttribute("aria-label", "Next region");
-    nextBtn.textContent = "Next";
+    nextBtn.textContent = "Next ›";
     navGroup.append(prevBtn, nextBtn);
 
     const hasSource = regions.some((region) => normalizeText(region?.source));
@@ -112,12 +123,14 @@
     const sourceBtn = document.createElement("button");
     sourceBtn.type = "button";
     sourceBtn.dataset.action = "toggle-source";
+    sourceBtn.setAttribute?.("aria-pressed", "false");
     sourceBtn.textContent = "Original";
     sourceBtn.hidden = !hasSource;
 
     const expandBtn = document.createElement("button");
     expandBtn.type = "button";
     expandBtn.dataset.action = "toggle-expand";
+    expandBtn.setAttribute?.("aria-pressed", "false");
     expandBtn.textContent = `All (${regions.length})`;
 
     if (regions.length <= 1) {
@@ -139,7 +152,13 @@
     const activeText = document.createElement("div");
     activeText.className = IMAGE_TEXT_CLASS;
     activeBody.append(activeSource, activeText);
-    activeCard.append(activeBadge, activeBody);
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = `${SCRIPT_PREFIX}__copy-btn`;
+    copyBtn.dataset.action = "copy-region";
+    copyBtn.setAttribute("aria-label", "Copy translation");
+    copyBtn.textContent = "Copy";
+    activeCard.append(activeBadge, activeBody, copyBtn);
 
     const listContainer = document.createElement("div");
     listContainer.className = IMAGE_VIEWER_LIST_CLASS;
@@ -175,7 +194,7 @@
     });
     listContainer.replaceChildren(...listItems);
 
-    sheet.append(sheetHeader, activeCard, listContainer);
+    sheet.append(sheetHandle, sheetHeader, activeCard, listContainer);
     dialog.append(topBar, stage, sheet);
     (document.body || document.documentElement).append(dialog);
 
@@ -342,6 +361,7 @@
       activeSource.hidden = !showSource || !normalizeText(sourceValue);
       assembleTranslatedContent(activeSource, sourceValue);
       assembleTranslatedContent(activeText, shownRegion?.translation || "");
+      copyBtn.disabled = !normalizeText(shownRegion?.translation || "");
     };
 
     const stepRegion = (delta) => {
@@ -355,10 +375,30 @@
     prevBtn.addEventListener?.("click", () => stepRegion(-1));
     nextBtn.addEventListener?.("click", () => stepRegion(1));
 
+    copyBtn.addEventListener?.("click", async (event) => {
+      event.stopPropagation?.();
+      const idx = state?.activeRegion
+        ? clampNumber(Number(state.activeRegion) - 1, 0, regions.length - 1)
+        : 0;
+      const text = regions[idx]?.translation || "";
+      if (!text) return;
+      try {
+        if (navigator?.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else if (typeof GM_setClipboard === "function") GM_setClipboard(text, "text");
+        toast("Copied translation");
+      } catch {
+        if (typeof GM_setClipboard === "function") {
+          GM_setClipboard(text, "text");
+          toast("Copied translation");
+        }
+      }
+    });
+
     sourceBtn.addEventListener?.("click", () => {
       showSource = !showSource;
       if (showSource) dialog.setAttribute?.("data-show-source", "true");
       else dialog.removeAttribute?.("data-show-source");
+      sourceBtn.setAttribute?.("aria-pressed", String(showSource));
       sourceBtn.textContent = showSource ? "Hide original" : "Original";
       syncActiveRegion(state?.activeRegion || "1");
     });
@@ -368,6 +408,7 @@
       listContainer.hidden = !expanded;
       if (expanded) dialog.setAttribute?.("data-expanded", "true");
       else dialog.removeAttribute?.("data-expanded");
+      expandBtn.setAttribute?.("aria-pressed", String(expanded));
       expandBtn.textContent = expanded
         ? "Collapse"
         : `All (${regions.length})`;
@@ -377,7 +418,8 @@
       pinsHidden = !pinsHidden;
       if (pinsHidden) dialog.setAttribute?.("data-hide-pins", "true");
       else dialog.removeAttribute?.("data-hide-pins");
-      togglePinsBtn.textContent = pinsHidden ? "Show pins" : "Hide pins";
+      togglePinsBtn.setAttribute?.("aria-pressed", String(!pinsHidden));
+      togglePinsBtn.textContent = pinsHidden ? "Show pins" : "Pins";
     });
 
     resetZoomBtn.addEventListener?.("click", () => {

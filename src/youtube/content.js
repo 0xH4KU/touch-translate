@@ -153,12 +153,62 @@
     return cues[lo]?.start ?? null;
   }
 
+  function createYoutubeNativeIcon(referenceBtn = null) {
+    const refSvg = referenceBtn?.querySelector?.("svg");
+    const svg = createSvgNode("svg", {
+      "aria-hidden": "true",
+      focusable: "false",
+      width: "100%",
+      height: "100%",
+      fill: "none",
+    });
+    const refVb = (refSvg?.getAttribute?.("viewBox") || "")
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
+    if (refVb.length === 4 && refVb[2] === 36 && refVb[3] === 36) {
+      svg.setAttribute("viewBox", "-6 -6 36 36");
+    } else {
+      svg.setAttribute("viewBox", "0 0 24 24");
+    }
+    const strokeAttrs = {
+      fill: "none",
+      stroke: "#ffffff",
+      "stroke-width": "1.8",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+    };
+    const frame = createSvgNode("rect", {
+      x: "3",
+      y: "5",
+      width: "18",
+      height: "14",
+      rx: "2.4",
+      ...strokeAttrs,
+    });
+    const glyph = createSvgNode("path", {
+      d: "M6.6 9.5h4.4M8.8 8.1v1.4c0 1.45-.85 2.75-2.05 3.45M7.75 11.15c.48.7 1.15 1.32 2.05 1.75",
+      ...strokeAttrs,
+      "stroke-width": "1.6",
+    });
+    const lines = createSvgNode("path", {
+      d: "M13 10.2h4.4M13 13.8h4.4",
+      ...strokeAttrs,
+      "stroke-width": "1.75",
+    });
+    svg.append(frame, glyph, lines);
+    return svg;
+  }
+
   function setSubtitleStatus(text, error = false) {
     if (!subtitleView) return;
     clearTimeout(subtitleView.errorTimer);
     subtitleView.status.textContent = text;
     subtitleView.status.dataset.error = String(error);
     subtitleView.retry.hidden = !error;
+    subtitleView.skipBtn.hidden = Boolean(error || !subtitleSession?.pausedForTranslation);
+    const hasPill = Boolean(text || !subtitleView.retry.hidden || !subtitleView.skipBtn.hidden);
+    subtitleView.statusPill.hidden = !hasPill;
     subtitleView.host.dataset.idle = String(Boolean(subtitleView.controls?.hidden) && !text);
     if (error && text) {
       subtitleView.errorTimer = setTimeout(() => {
@@ -176,10 +226,16 @@
     const cc = view.mode === "shorts" ? null : findNativeCcButton(view.player);
     if (cc && cc.parentElement) {
       if (view.trigger.previousElementSibling !== cc) cc.after(view.trigger);
-      view.trigger.dataset.docked = "control";
+      if (view.trigger.dataset.docked !== "control") {
+        view.trigger.dataset.docked = "control";
+        view.trigger.replaceChildren(createYoutubeNativeIcon(cc));
+      }
     } else {
       if (view.trigger.parentElement !== view.toolbar) view.toolbar.append(view.trigger);
-      view.trigger.dataset.docked = "overlay";
+      if (view.trigger.dataset.docked !== "overlay") {
+        view.trigger.dataset.docked = "overlay";
+        view.trigger.replaceChildren(createYoutubeNativeIcon(null));
+      }
     }
   }
 
@@ -209,6 +265,13 @@
     if (!view) return;
     clearTimeout(view.controlsTimer);
     if (!view.controls.hidden) {
+      const activeEl = document.activeElement;
+      const editingInput = Boolean(
+        activeEl &&
+          view.controls.contains(activeEl) &&
+          /^(?:INPUT|SELECT|TEXTAREA)$/.test(activeEl.tagName || ""),
+      );
+      if (view.activeTab === "api" || editingInput) return;
       view.controlsTimer = setTimeout(() => {
         setPreferencesOpen(view, false);
       }, view.dismissMs ?? SUBTITLE_DISMISS_MS);
@@ -218,15 +281,20 @@
   function setPreferencesOpen(view = subtitleView, open = Boolean(view?.controls.hidden)) {
     if (!view) return;
     syncSubtitleTriggerDock(view);
+    if (open) {
+      view.syncApiForm?.();
+      view.syncModeButtons?.();
+    }
     view.controls.hidden = !open;
     view.trigger.setAttribute("aria-expanded", String(open));
+    view.player.classList?.toggle?.(`${SCRIPT_PREFIX}__popover-open`, open);
     if (open) {
       const playerRect = view.player.getBoundingClientRect?.();
       const triggerRect = view.trigger.getBoundingClientRect?.();
       if (playerRect?.width > 0 && triggerRect?.width > 0) {
-        const right = Math.max(8, Math.min(Math.max(8, playerRect.width - 252), Math.round(playerRect.right - triggerRect.right)));
+        const right = Math.max(8, Math.min(Math.max(8, playerRect.width - 360), Math.round(playerRect.right - triggerRect.right)));
         view.controls.style.setProperty("--pref-right", `${right}px`);
-        view.controls.style.setProperty("--pref-offset", `${Math.max(52, Math.round(playerRect.bottom - triggerRect.top + 8))}px`);
+        view.controls.style.setProperty("--pref-offset", `${Math.max(54, Math.round(playerRect.bottom - triggerRect.top + 8))}px`);
       }
     }
     schedulePreferencesHide(view);
@@ -274,16 +342,10 @@
     host.dataset.mode = mode;
     host.dataset.idle = "true";
     host.dataset.paused = String(Boolean(video.paused));
+
     const toolbar = document.createElement("div");
     toolbar.className = `${SCRIPT_PREFIX}__toolbar`;
-    const button = (text, action, parent = toolbar) => {
-      const element = document.createElement("button");
-      element.type = "button";
-      element.textContent = text;
-      element.addEventListener("click", (event) => { event.stopPropagation(); action(); });
-      parent.append(element);
-      return element;
-    };
+
     const preferences = loadSubtitlePreferences();
     const trigger = document.createElement("button");
     trigger.type = "button";
@@ -293,61 +355,324 @@
     trigger.setAttribute("aria-label", "Touch YouTube Translate preferences");
     trigger.setAttribute("aria-expanded", "false");
     trigger.title = SCRIPT_NAME;
-    const badge = document.createElement("span");
-    badge.className = `${SCRIPT_PREFIX}__badge`;
-    badge.textContent = "譯";
-    trigger.append(badge);
+    trigger.append(createYoutubeNativeIcon(findNativeCcButton(player)));
+
+    // Popover panel (ytplus-inspired 2-tab card layout: Subtitles | API)
     const controls = document.createElement("div");
     controls.className = `${SCRIPT_PREFIX}__preferences`;
     controls.hidden = true;
-    const toggle = button("Translate CC", toggleYoutubeSubtitles, controls);
-    toggle.setAttribute("aria-pressed", "false");
-    const preference = (text, key, type, min, max) => {
-      const label = document.createElement("label");
-      const input = document.createElement("input");
-      input.type = type;
-      if (type === "checkbox") input.checked = preferences[key];
-      else {
-        input.min = min;
-        input.max = max;
-        input.value = preferences[key];
-        input.addEventListener("input", () => {
-          preferences[key] = Number(input.value);
-          applySubtitlePreferences();
-        });
-      }
-      input.addEventListener("change", () => {
-        preferences[key] = type === "checkbox" ? input.checked : Number(input.value);
-        GM_setValue(PREFERENCES_KEY, preferences);
-        applySubtitlePreferences();
-        if (key === "smart" && subtitleSession) resegmentYoutubeSubtitles();
-        else if (key === "forceAi" && subtitleView?.preferences.enabled) restartYoutubeSubtitles();
-        else if (key === "smartContext" && subtitleSession && !subtitleSession.nativeBilingual) {
-          void refreshYoutubeSmartContext(subtitleSession);
-        }
-      });
-      label.append(text, input);
-      controls.append(label);
-    };
-    preference("Smart segmentation", "smart", "checkbox");
-    preference("AI smart context", "smartContext", "checkbox");
-    preference("Force AI translation", "forceAi", "checkbox");
-    preference("Translation only", "translationOnly", "checkbox");
-    preference("Text size", "fontSize", "range", 14, 36);
-    preference("Bottom position", "bottom", "range", 0, 35);
-    button("API", () => {
+
+    const header = document.createElement("div");
+    header.className = `${SCRIPT_PREFIX}__popover-header`;
+    const brandRow = document.createElement("div");
+    brandRow.className = `${SCRIPT_PREFIX}__brand-row`;
+    const brandLeft = document.createElement("span");
+    brandLeft.className = `${SCRIPT_PREFIX}__brand-left`;
+    const brandSvg = createYoutubeNativeIcon(null);
+    brandSvg.setAttribute("width", "18");
+    brandSvg.setAttribute("height", "18");
+    const brandText = document.createElement("span");
+    brandText.textContent = "Touch YouTube";
+    brandLeft.append(brandSvg, brandText);
+
+    const closePopBtn = document.createElement("button");
+    closePopBtn.type = "button";
+    closePopBtn.className = `${SCRIPT_PREFIX}__icon-close`;
+    closePopBtn.setAttribute("aria-label", "Close preferences");
+    closePopBtn.textContent = "✕";
+    closePopBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
       setPreferencesOpen(subtitleView, false);
-      configureSettings().then((saved) => {
-        if (saved && subtitleView?.preferences.enabled) restartYoutubeSubtitles();
-      }).catch(reportError);
-    }, controls);
-    const retry = button("Retry", retryYoutubeSubtitles, toolbar);
-    retry.hidden = true;
+    });
+    brandRow.append(brandLeft, closePopBtn);
+
+    const tabBar = document.createElement("div");
+    tabBar.className = `${SCRIPT_PREFIX}__tabs`;
+    tabBar.style.setProperty("--seg-cols", "2");
+    const subTabBtn = document.createElement("button");
+    subTabBtn.type = "button";
+    subTabBtn.className = `${SCRIPT_PREFIX}__tab-btn ${SCRIPT_PREFIX}__active`;
+    subTabBtn.dataset.tab = "subtitles";
+    subTabBtn.textContent = "Subtitles";
+    const apiTabBtn = document.createElement("button");
+    apiTabBtn.type = "button";
+    apiTabBtn.className = `${SCRIPT_PREFIX}__tab-btn`;
+    apiTabBtn.dataset.tab = "api";
+    apiTabBtn.textContent = "API";
+    tabBar.append(subTabBtn, apiTabBtn);
+    header.append(brandRow, tabBar);
+
+    const popBody = document.createElement("div");
+    popBody.className = `${SCRIPT_PREFIX}__popover-body`;
+
+    // --- Pane 1: Subtitles ---
+    const subPane = document.createElement("div");
+    subPane.className = `${SCRIPT_PREFIX}__pane`;
+
+    const modeCard = document.createElement("div");
+    modeCard.className = `${SCRIPT_PREFIX}__card`;
+    const modeLabel = document.createElement("span");
+    modeLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    modeLabel.textContent = "Display Mode";
+    const modeSeg = document.createElement("div");
+    modeSeg.className = `${SCRIPT_PREFIX}__segmented`;
+    modeSeg.style.setProperty("--seg-cols", "3");
+    const modeButtons = new Map();
+
+    // Compatibility toggle button (used by menu & tests)
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = `${SCRIPT_PREFIX}__compat-toggle`;
+    toggle.textContent = "Translate CC";
+    toggle.setAttribute("aria-pressed", "false");
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleYoutubeSubtitles();
+    });
+
+    const syncModeButtons = () => {
+      const currentMode = !preferences.enabled
+        ? "off"
+        : preferences.translationOnly
+          ? "translationOnly"
+          : "bilingual";
+      for (const [m, btn] of modeButtons.entries()) {
+        const active = m === currentMode;
+        btn.classList.toggle(`${SCRIPT_PREFIX}__active`, active);
+        btn.setAttribute("aria-pressed", String(active));
+      }
+      toggle.setAttribute("aria-pressed", String(Boolean(preferences.enabled)));
+      toggle.textContent = preferences.enabled ? "Stop CC" : "Translate CC";
+    };
+
+    const setDisplayMode = (nextMode) => {
+      if (nextMode === "off") {
+        preferences.enabled = false;
+        GM_setValue(PREFERENCES_KEY, preferences);
+        syncModeButtons();
+        stopYoutubeSubtitles();
+        return;
+      }
+      const wasEnabled = preferences.enabled;
+      preferences.enabled = true;
+      preferences.translationOnly = nextMode === "translationOnly";
+      GM_setValue(PREFERENCES_KEY, preferences);
+      syncModeButtons();
+      applySubtitlePreferences();
+      if (!wasEnabled || !subtitleSession) {
+        void startYoutubeSubtitles(false);
+      }
+    };
+
+    for (const [modeVal, label] of [
+      ["bilingual", "Bilingual"],
+      ["translationOnly", "Translation"],
+      ["off", "Off"],
+    ]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `${SCRIPT_PREFIX}__seg-btn`;
+      btn.dataset.modeBtn = modeVal;
+      btn.textContent = label;
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setDisplayMode(modeVal);
+      });
+      modeButtons.set(modeVal, btn);
+      modeSeg.append(btn);
+    }
+    modeCard.append(modeLabel, modeSeg);
+
+    // Card 2: Sliders with clickable reset value badges
+    const styleCard = document.createElement("div");
+    styleCard.className = `${SCRIPT_PREFIX}__card`;
+
+    const makeSliderRow = (labelText, key, min, max, step, defaultValue, formatBadge) => {
+      const row = document.createElement("label");
+      row.className = `${SCRIPT_PREFIX}__slider-row`;
+      const top = document.createElement("div");
+      top.className = `${SCRIPT_PREFIX}__row-header`;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = `${SCRIPT_PREFIX}__label`;
+      nameSpan.textContent = labelText;
+
+      const badge = document.createElement("button");
+      badge.type = "button";
+      badge.className = `${SCRIPT_PREFIX}__value-badge`;
+      badge.title = `Click to reset to ${formatBadge(defaultValue)}`;
+      badge.textContent = formatBadge(preferences[key]);
+
+      const input = document.createElement("input");
+      input.type = "range";
+      input.className = `${SCRIPT_PREFIX}__slider`;
+      input.min = String(min);
+      input.max = String(max);
+      if (step) input.step = String(step);
+      input.value = String(preferences[key]);
+
+      const applyVal = (val, persist) => {
+        preferences[key] = val;
+        badge.textContent = formatBadge(val);
+        input.value = String(val);
+        if (persist) GM_setValue(PREFERENCES_KEY, preferences);
+        applySubtitlePreferences();
+      };
+
+      badge.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        applyVal(defaultValue, true);
+      });
+      input.addEventListener("input", () => {
+        applyVal(Number(input.value), false);
+      });
+      input.addEventListener("change", () => {
+        applyVal(Number(input.value), true);
+      });
+
+      top.append(nameSpan, badge);
+      row.append(top, input);
+      return row;
+    };
+
+    styleCard.append(
+      makeSliderRow("Text size", "fontSize", 14, 36, 1, 22, (v) => `${Math.round(v)}px`),
+      makeSliderRow("Bottom position", "bottom", 0, 35, 1, 0, (v) => `${Math.round(v)}%`),
+      makeSliderRow("Backdrop opacity", "backdropOpacity", 0, 0.95, 0.05, 0.42, (v) => `${Math.round(v * 100)}%`),
+    );
+
+    // Card 3: Switches (NO AI smart context)
+    const optionsCard = document.createElement("div");
+    optionsCard.className = `${SCRIPT_PREFIX}__card`;
+
+    const makeOptionSwitch = (labelText, key) => {
+      const sw = createSwitchRow(labelText, key, preferences[key], {
+        onChange: (checked) => {
+          preferences[key] = checked;
+          GM_setValue(PREFERENCES_KEY, preferences);
+          applySubtitlePreferences();
+          if (key === "smart" && subtitleSession) resegmentYoutubeSubtitles();
+          else if (key === "forceAi" && subtitleView?.preferences.enabled) restartYoutubeSubtitles();
+        },
+      });
+      return sw.row;
+    };
+
+    optionsCard.append(
+      makeOptionSwitch("Smart segmentation", "smart"),
+      makeOptionSwitch("Force AI translation", "forceAi"),
+    );
+
+    subPane.append(modeCard, styleCard, optionsCard);
+
+    // --- Pane 2: API ---
+    const apiPane = document.createElement("div");
+    apiPane.className = `${SCRIPT_PREFIX}__pane`;
+    apiPane.hidden = true;
+
+    let apiSection = buildApiSettingsSection(loadSettings(), { idPrefix: "yt-panel" });
+    const apiForm = document.createElement("form");
+    apiForm.className = `${SCRIPT_PREFIX}__api-form`;
+    const apiError = document.createElement("p");
+    apiError.dataset.error = "";
+    apiError.setAttribute("role", "alert");
+    apiError.hidden = true;
+    const apiActions = document.createElement("div");
+    apiActions.className = `${SCRIPT_PREFIX}__dialog-actions`;
+    const apiSaveBtn = document.createElement("button");
+    apiSaveBtn.type = "submit";
+    apiSaveBtn.dataset.action = "save";
+    apiSaveBtn.textContent = "Save API";
+    apiActions.append(apiSaveBtn);
+
+    const mountApiFormBody = () => {
+      apiSection = buildApiSettingsSection(loadSettings(), { idPrefix: "yt-panel" });
+      apiError.hidden = true;
+      apiError.textContent = "";
+      apiForm.replaceChildren(...apiSection.cards, apiError, apiActions);
+    };
+    mountApiFormBody();
+
+    apiForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const data = new FormData(apiForm);
+      try {
+        const next = apiSection.readValues(data);
+        GM_setValue(SETTINGS_KEY, next);
+        apiError.hidden = true;
+        toast("API settings saved");
+        switchTab("subtitles");
+        if (subtitleView?.preferences.enabled) restartYoutubeSubtitles();
+      } catch (settingsError) {
+        apiError.textContent = errorMessageFor(settingsError);
+        apiError.hidden = false;
+      }
+    });
+    apiPane.append(apiForm);
+
+    const switchTab = (tabId) => {
+      if (subtitleView) subtitleView.activeTab = tabId;
+      subTabBtn.classList.toggle(`${SCRIPT_PREFIX}__active`, tabId === "subtitles");
+      apiTabBtn.classList.toggle(`${SCRIPT_PREFIX}__active`, tabId === "api");
+      subPane.hidden = tabId !== "subtitles";
+      apiPane.hidden = tabId !== "api";
+      if (tabId === "api") {
+        mountApiFormBody();
+        clearTimeout(subtitleView?.controlsTimer);
+      } else {
+        schedulePreferencesHide(subtitleView);
+      }
+    };
+
+    subTabBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      switchTab("subtitles");
+    });
+    apiTabBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      switchTab("api");
+    });
+
+    popBody.append(subPane, apiPane);
+    controls.append(header, popBody);
+    toolbar.append(trigger);
+
+    // Centered subtitle layer: Status pill (above) + Captions box (below)
+    const subtitleLayer = document.createElement("div");
+    subtitleLayer.className = `${SCRIPT_PREFIX}__subtitle-layer`;
+
+    const statusPill = document.createElement("div");
+    statusPill.className = `${SCRIPT_PREFIX}__status-pill`;
+    statusPill.hidden = true;
+    const statusDot = document.createElement("span");
+    statusDot.className = `${SCRIPT_PREFIX}__status-dot`;
+    statusDot.setAttribute("aria-hidden", "true");
     const status = document.createElement("span");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     status.className = `${SCRIPT_PREFIX}__status`;
-    toolbar.append(status, trigger);
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = `${SCRIPT_PREFIX}__status-btn`;
+    skipBtn.textContent = "Skip";
+    skipBtn.title = "Play immediately";
+    skipBtn.hidden = true;
+    skipBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      skipBufferingHold();
+    });
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = `${SCRIPT_PREFIX}__status-btn`;
+    retry.textContent = "Retry";
+    retry.hidden = true;
+    retry.addEventListener("click", (event) => {
+      event.stopPropagation();
+      retryYoutubeSubtitles();
+    });
+    statusPill.append(statusDot, status, skipBtn, retry);
+
     const captions = document.createElement("div");
     captions.className = `${SCRIPT_PREFIX}__captions`;
     captions.hidden = true;
@@ -355,13 +680,16 @@
     source.dir = translation.dir = "auto";
     translation.className = `${SCRIPT_PREFIX}__translation`;
     captions.append(source, translation);
-    host.append(toolbar, controls, captions);
+
+    subtitleLayer.append(statusPill, captions);
+    host.append(toolbar, controls, subtitleLayer);
+
     trigger.addEventListener("click", (event) => {
       event.stopPropagation();
       setPreferencesOpen(subtitleView, controls.hidden);
     });
-    for (const element of [toolbar, controls, trigger]) {
-      for (const type of ["click", "dblclick", "pointerdown", "pointerup", "keydown", "touchstart", "touchend"]) {
+    for (const element of [toolbar, controls, trigger, statusPill]) {
+      for (const type of ["click", "dblclick", "pointerdown", "pointerup", "keydown", "keyup", "keypress", "touchstart", "touchend"]) {
         element.addEventListener(type, (event) => event.stopPropagation());
       }
     }
@@ -424,19 +752,27 @@
     player.append(host);
     const position = player.style.position;
     if (getComputedStyle(player).position === "static") player.style.position = "relative";
-    subtitleView = { host, toolbar, player, video, mode, trigger, toggle, controls, retry, status, captions, source, translation, preferences, position, cleanup() {
-      clearTimeout(autohideTimer);
-      clearTimeout(subtitleView.controlsTimer);
-      clearTimeout(subtitleView.errorTimer);
-      cancelAnimationFrame(positionFrame);
-      positionObserver.disconnect();
-      sizeObserver.disconnect();
-      window.removeEventListener("resize", schedulePosition);
-      player.removeEventListener("transitionend", schedulePosition);
-      for (const type of ["pointerdown", "touchstart", "click"]) document.removeEventListener(type, dismissOnScreenTouch, { capture: true });
-      for (const type of ["pointerdown", "pointermove", "touchstart", "keydown"]) player.removeEventListener(type, noteActivity);
-      for (const type of ["play", "pause", "ended"]) video.removeEventListener(type, noteActivity);
-    } };
+    subtitleView = {
+      host, toolbar, player, video, mode, trigger, toggle, controls,
+      statusPill, status, skipBtn, retry, subtitleLayer, captions, source, translation,
+      preferences, position, activeTab: "subtitles",
+      syncModeButtons,
+      syncApiForm: mountApiFormBody,
+      cleanup() {
+        clearTimeout(autohideTimer);
+        clearTimeout(subtitleView.controlsTimer);
+        clearTimeout(subtitleView.errorTimer);
+        cancelAnimationFrame(positionFrame);
+        positionObserver.disconnect();
+        sizeObserver.disconnect();
+        window.removeEventListener("resize", schedulePosition);
+        player.removeEventListener("transitionend", schedulePosition);
+        for (const type of ["pointerdown", "touchstart", "click"]) document.removeEventListener(type, dismissOnScreenTouch, { capture: true });
+        for (const type of ["pointerdown", "pointermove", "touchstart", "keydown"]) player.removeEventListener(type, noteActivity);
+        for (const type of ["play", "pause", "ended"]) video.removeEventListener(type, noteActivity);
+      },
+    };
+    syncModeButtons();
     syncSubtitleTriggerDock(subtitleView);
     applySubtitlePreferences();
   }
@@ -446,6 +782,9 @@
     const preferences = subtitleView.preferences;
     subtitleView.host.style.setProperty("--subtitle-size", `${preferences.fontSize}px`);
     subtitleView.host.style.setProperty("--subtitle-bottom", `${preferences.bottom}%`);
+    const alpha = Math.max(0, Math.min(0.95, preferences.backdropOpacity ?? 0.42));
+    subtitleView.host.style.setProperty("--subtitle-backdrop-alpha", String(alpha));
+    subtitleView.captions.dataset.withBackdrop = String(alpha > 0.01);
     updateSubtitlePosition();
     if (subtitleSession) {
       subtitleSession.preferences = { ...preferences };

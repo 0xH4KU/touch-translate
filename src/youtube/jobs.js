@@ -32,7 +32,6 @@
       const snapshot = await captionBridgeRequest("snapshot", { videoId: session.videoId }, signal);
       if (snapshot?.videoId === session.videoId) {
         if (snapshot.live) throw new Error("Live captions are not supported yet. Use a regular YouTube video.");
-        session.videoTitle = snapshot.title || document.title || "";
         const track = selectYoutubeTrack(snapshot, targetLanguage);
         if (!track) {
           const err = new Error("This video has no available captions. Speech transcription is not included.");
@@ -66,10 +65,6 @@
             session.sourceLanguage = track.languageCode;
             session.rawFragments = fragments;
             session.scrollingFragments = parsed.scrollingCues || fragments;
-            session.transcriptHash =
-              typeof hashString64 === "function"
-                ? hashString64(joinCaptionText(fragments))
-                : "";
             session.automatic = track.kind === "asr" || parsed.format === "scrolling-asr";
             session.preSegmented = Boolean(parsed.preSegmented);
             const targetTrack = selectTargetYoutubeTrack(snapshot, track, targetLanguage, forceAi);
@@ -248,6 +243,10 @@
       }
       session.pausedForTranslation = true;
       session.video.pause();
+      if (subtitleView?.skipBtn) {
+        subtitleView.skipBtn.hidden = false;
+        if (subtitleView.statusPill) subtitleView.statusPill.hidden = false;
+      }
     }
     clearTimeout(session.pauseWaitTimer);
     session.pauseWaitTimer = setTimeout(() => {
@@ -262,6 +261,9 @@
     session.pauseWaitTimer = null;
     if (!session.pausedForTranslation) return;
     session.pausedForTranslation = false;
+    if (subtitleView?.skipBtn) {
+      subtitleView.skipBtn.hidden = true;
+    }
     const video = session.video;
     if (
       video &&
@@ -276,6 +278,15 @@
       } finally {
         session.resumingForTranslation = false;
       }
+    }
+  }
+
+  function skipBufferingHold(session = subtitleSession) {
+    if (!session) return;
+    session.awaitingInitialReady = false;
+    resumeIfPausedByUs(session);
+    if (typeof setSubtitleStatus === "function" && subtitleView && !subtitleView.status.dataset.error?.includes("true")) {
+      setSubtitleStatus("");
     }
   }
 
@@ -308,37 +319,13 @@
     }
   }
 
-  function sessionContextHash(session) {
-    if (!session.preferences?.smartContext) return "";
-    if (session.transcriptHash) return session.transcriptHash;
-    const parts = [session.videoTitle || "", session.videoSummary || ""].filter(Boolean);
-    return parts.length && typeof hashString64 === "function" ? hashString64(parts.join("\u0000")) : "";
-  }
-
-  async function ensureVideoSummary(session) {
-    if (!session.preferences?.smartContext || session.summaryAttempted) return;
-    session.summaryAttempted = true;
-    try {
-      session.videoSummary = await getOrCreateVideoSummary(
-        session.videoTitle || document.title || "",
-        session.rawFragments || [],
-        session.settings,
-        session.controller.signal,
-      );
-    } catch (error) {
-      if (error?.name === "AbortError") throw error;
-      session.videoSummary = "";
-    }
-  }
-
   function hydrateCachedCues(session, curTimeMs, curRate) {
-    const ctxHash = sessionContextHash(session);
     const cacheSnapshot = loadCache();
     let hydrated = false;
     for (const cue of session.cues || []) {
       if (cue.done || cue.end <= curTimeMs) continue;
       if (cue.start > curTimeMs + TRANSLATE_LOOKAHEAD_MS * curRate) break;
-      const cueKey = subtitleCueCacheKey(cue.text, session.settings, ctxHash);
+      const cueKey = subtitleCueCacheKey(cue.text, session.settings);
       const cachedCue = cacheSnapshot[cueKey];
       if (typeof cachedCue?.translation === "string" && cachedCue.translation) {
         cue.translation = cachedCue.translation;
@@ -441,13 +428,9 @@
       if (!batch.length) break;
 
       for (const cue of batch) cue.translating = true;
-      const activeCtxHash = sessionContextHash(session);
       const handle = requestSubtitleTranslation(
         {
           cues: batch.map((c) => c.text),
-          videoTitle: session.videoTitle || "",
-          videoSummary: session.videoSummary || "",
-          smartContext: Boolean(session.preferences?.smartContext),
         },
         session.settings,
       );
@@ -467,7 +450,7 @@
             cue.done = true;
             cue.failed = false;
             cue.translating = false;
-            cacheEntries[subtitleCueCacheKey(cue.text, session.settings, activeCtxHash)] = {
+            cacheEntries[subtitleCueCacheKey(cue.text, session.settings)] = {
               at: Date.now(),
               translation: translatedText,
             };
@@ -489,7 +472,7 @@
               if (typeof partial[idx] === "string" && partial[idx]) {
                 cue.translation = partial[idx];
                 cue.done = true;
-                cacheEntries[subtitleCueCacheKey(cue.text, session.settings, activeCtxHash)] = {
+                cacheEntries[subtitleCueCacheKey(cue.text, session.settings)] = {
                   at: Date.now(),
                   translation: partial[idx],
                 };
@@ -648,10 +631,6 @@
       if (session.awaitingInitialReady === undefined) session.awaitingInitialReady = true;
     }
 
-    if (session.preferences?.smartContext && !session.summaryAttempted) {
-      void ensureVideoSummary(session).catch(() => {});
-    }
-
     const generation = session.generation;
     ensureSegmentationLoop(session, generation);
     dispatchTranslationBatches(session, generation);
@@ -684,6 +663,7 @@
       subtitleView.trigger.dataset.active = "false";
       subtitleView.toggle.textContent = "Translate CC";
       subtitleView.toggle.setAttribute("aria-pressed", "false");
+      subtitleView.syncModeButtons?.();
       subtitleView.captions.hidden = true;
       subtitleView.source.textContent = subtitleView.translation.textContent = "";
       delete subtitleView.translation.dataset.pending;
@@ -700,6 +680,7 @@
     view.trigger.dataset.active = "true";
     view.toggle.textContent = "Cancel";
     view.toggle.setAttribute("aria-pressed", "true");
+    view.syncModeButtons?.();
     try {
       let settings = loadSettings();
       const forceAi = Boolean(view.preferences.forceAi);
@@ -750,10 +731,6 @@
         pausedForTranslation: false,
         resumingForTranslation: false,
         translatedBatches: 0,
-        videoTitle: "",
-        videoSummary: "",
-        transcriptHash: "",
-        summaryAttempted: false,
       };
       subtitleSession = session;
       setSubtitleStatus("Loading YouTube captions…");
@@ -810,6 +787,7 @@
       listen("ratechange", () => { renderSubtitles(session); void pumpSubtitleQueue(session); });
       session.player.classList.add(`${SCRIPT_PREFIX}__active`);
       view.toggle.textContent = "Stop CC";
+      view.syncModeButtons?.();
       renderSubtitles(session);
       if (session.nativeBilingual) {
         setSubtitleStatus("");
@@ -827,10 +805,11 @@
   }
 
   function toggleYoutubeSubtitles() {
-    const active = subtitleView?.toggle.getAttribute("aria-pressed") === "true";
+    const active = Boolean(subtitleSession || subtitleView?.toggle?.getAttribute("aria-pressed") === "true");
     if (subtitleView) {
       subtitleView.preferences.enabled = !active;
       GM_setValue(PREFERENCES_KEY, subtitleView.preferences);
+      subtitleView.syncModeButtons?.();
     }
     if (active) stopYoutubeSubtitles();
     else void startYoutubeSubtitles(false);
@@ -856,16 +835,6 @@
     renderSubtitles(session);
     setSubtitleStatus("Translating nearby captions…");
     void pumpSubtitleQueue(session);
-  }
-
-  async function refreshYoutubeSmartContext(session) {
-    if (!session || session !== subtitleSession) return;
-    session.summaryAttempted = false;
-    session.videoSummary = "";
-    if (session.preferences?.smartContext) {
-      await ensureVideoSummary(session).catch(() => {});
-    }
-    if (session === subtitleSession) void pumpSubtitleQueue(session);
   }
 
   function retryYoutubeSubtitles() {

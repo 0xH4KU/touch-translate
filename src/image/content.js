@@ -404,17 +404,20 @@
       const isActive = Boolean(active && region === active);
       if (isActive) group.setAttribute?.("data-active", "true");
       else group.removeAttribute?.("data-active");
-      const color = isActive ? "#f59e0b" : "#5865f2";
-      const badgeOpacity = isActive ? "1" : hasSelection ? "0.48" : "0.86";
+      const boxColor = "#f59e0b";
+      const pinFill = isActive ? "#f59e0b" : "#18181f";
+      const pinStroke = isActive ? "#ffffff" : "rgba(255, 255, 255, 0.72)";
+      const badgeOpacity = isActive ? "1" : hasSelection ? "0.52" : "0.88";
       const rects = group.querySelectorAll?.("rect") || [];
       if (rects[0]) {
-        rects[0].setAttribute?.("fill", color);
+        rects[0].setAttribute?.("fill", boxColor);
         rects[0].setAttribute?.("fill-opacity", isActive ? "0.14" : "0");
-        rects[0].setAttribute?.("stroke", color);
+        rects[0].setAttribute?.("stroke", boxColor);
         rects[0].setAttribute?.("stroke-opacity", isActive ? "0.95" : "0");
       }
       if (rects[1]) {
-        rects[1].setAttribute?.("fill", color);
+        rects[1].setAttribute?.("fill", pinFill);
+        rects[1].setAttribute?.("stroke", pinStroke);
         rects[1].setAttribute?.("opacity", badgeOpacity);
       }
       const textNode = group.querySelector?.("text");
@@ -475,8 +478,10 @@
     });
     const groups = items.map((item) => {
       const isActive = active === item.label;
-      const color = isActive ? "#f59e0b" : "#5865f2";
-      const badgeOpacity = isActive ? "1" : hasSelection ? "0.48" : "0.86";
+      const boxColor = "#f59e0b";
+      const pinFill = isActive ? "#f59e0b" : "#18181f";
+      const pinStroke = isActive ? "#ffffff" : "rgba(255, 255, 255, 0.72)";
+      const badgeOpacity = isActive ? "1" : hasSelection ? "0.52" : "0.88";
       const groupAttrs = {
         class: IMAGE_REGION_CLASS,
         "data-region": item.label,
@@ -485,11 +490,11 @@
       const group = createSvgElement("g", groupAttrs);
       if (group.dataset) group.dataset.region = item.label;
       const boxRect = createSvgElement("rect", {
-        fill: color,
+        fill: boxColor,
         "fill-opacity": isActive ? "0.14" : "0",
         height: item.boxHeight,
-        rx: 4,
-        stroke: color,
+        rx: 6,
+        stroke: boxColor,
         "stroke-opacity": isActive ? "0.95" : "0",
         "stroke-width": item.strokeWidth,
         width: item.boxWidth,
@@ -497,11 +502,11 @@
         y: item.y,
       });
       const labelRect = createSvgElement("rect", {
-        fill: color,
+        fill: pinFill,
         height: item.labelHeight,
         opacity: badgeOpacity,
-        rx: 4,
-        stroke: "#ffffff",
+        rx: Math.round(item.labelHeight / 2),
+        stroke: pinStroke,
         "stroke-width": Math.max(1.5, item.strokeWidth - 0.5),
         width: item.labelWidth,
         x: item.labelX,

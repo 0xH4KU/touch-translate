@@ -102,9 +102,10 @@ export async function runYoutubeBrowserChecks(source) {
     assert(view.trigger.previousElementSibling === cc, "The single trigger button must dock right next to YouTube's CC button");
     assert(view.trigger.getBoundingClientRect().height >= 44, "Trigger button must retain a 44px touch target");
     assert(view.controls.hidden, "Detailed preferences must start closed behind the single trigger button");
-    assert(view.preferences.smartContext === false, "AI smart context must default to false");
+    assert(!("smartContext" in view.preferences), "AI smart context must be removed from YouTube preferences");
+    assert(view.preferences.backdropOpacity === 0.42, "Backdrop opacity must default to 0.42");
     view.trigger.click();
-    assert(!view.controls.hidden && view.toggle.getBoundingClientRect().height >= 44, "Clicking the trigger button must open detailed preferences");
+    assert(!view.controls.hidden && view.controls.querySelector('[data-mode-btn="bilingual"]').getBoundingClientRect().height >= 30, "Clicking the trigger button must open detailed preferences");
     view.trigger.click();
     assert(view.controls.hidden, "Clicking the trigger button again must close detailed preferences");
     view.trigger.click();
@@ -115,9 +116,10 @@ export async function runYoutubeBrowserChecks(source) {
     assert(!view.controls.hidden, "Preferences must reopen before inactivity check");
     await until(() => view.controls.hidden);
     api.setSubtitleStatus("Transient translation error", true);
-    assert(view.status.textContent === "Transient translation error" && !view.retry.hidden, "Error status must display with retry action");
+    assert(view.status.textContent === "Transient translation error" && !view.retry.hidden && !view.statusPill.hidden, "Error status must display inside centered status pill with retry action");
+    assert(view.subtitleLayer.contains(view.statusPill) && view.subtitleLayer.contains(view.captions), "Status pill must live in the centered subtitle layer above captions");
     document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
-    assert(!view.status.textContent && view.retry.hidden, "Touching the screen must dismiss the error status");
+    assert(!view.status.textContent && view.retry.hidden && view.statusPill.hidden, "Touching the screen must dismiss the error status");
     api.setSubtitleStatus("Auto-hiding translation error", true);
     await until(() => !view.status.textContent && view.retry.hidden);
     delete view.dismissMs;
@@ -159,8 +161,8 @@ export async function runYoutubeBrowserChecks(source) {
     await api.startYoutubeSubtitles();
     await until(() => requests.length > 0);
     assert(captionLoads === 2 && cc.getAttribute("aria-pressed") === "true", "An expired caption token must recover by enabling CC and re-reading the player URL");
-    // Privacy: with smartContext=false, the title must not be sent
-    assert(!requests[0].options.data.includes("Fixture Video Title"), "Video title must not be sent when AI smart context is off");
+    // Privacy: video title must never be sent
+    assert(!requests[0].options.data.includes("Fixture Video Title"), "Video title must never be sent to the translation API");
     await finishPrefetch('<img src=x onerror="window.subtitleXss=true"> 譯文');
     api.renderSubtitles();
     const view = api.getView();
@@ -216,14 +218,14 @@ export async function runYoutubeBrowserChecks(source) {
     player.classList.remove("ytp-autohide");
   });
 
-  await check("Display controls update the active player", async () => {
+  await check("Display controls and inline API tab update the active player", async () => {
     const view = api.getView();
-    const checkbox = [...view.host.querySelectorAll("label")].find((label) => label.textContent.includes("Translation only")).querySelector("input");
-    checkbox.checked = true;
-    checkbox.dispatchEvent(new Event("change"));
+    const transOnlyBtn = view.controls.querySelector('[data-mode-btn="translationOnly"]');
+    const bilingualBtn = view.controls.querySelector('[data-mode-btn="bilingual"]');
+    transOnlyBtn.click();
     assert(view.source.hidden, "Translation-only mode must hide the source");
-    checkbox.checked = false;
-    checkbox.dispatchEvent(new Event("change"));
+    bilingualBtn.click();
+    assert(!view.source.hidden, "Bilingual mode must restore the source above the yellow translation");
     const size = [...view.host.querySelectorAll("label")].find((label) => label.textContent.includes("Text size")).querySelector("input");
     const originalSize = size.value;
     size.value = "30";
@@ -234,6 +236,23 @@ export async function runYoutubeBrowserChecks(source) {
     assert(getComputedStyle(view.captions).fontSize === "28px", "The size slider must affect the actual rendered text");
     size.value = originalSize;
     size.dispatchEvent(new Event("change"));
+
+    const backdrop = [...view.host.querySelectorAll("label")].find((label) => label.textContent.includes("Backdrop opacity")).querySelector("input");
+    backdrop.value = "0";
+    backdrop.dispatchEvent(new Event("input"));
+    assert(view.captions.dataset.withBackdrop === "false", "Setting backdrop opacity to 0 must disable the backdrop");
+    backdrop.value = "0.42";
+    backdrop.dispatchEvent(new Event("change"));
+    assert(view.captions.dataset.withBackdrop === "true", "Restoring backdrop opacity must re-enable the smoked-glass backdrop");
+
+    // Inline API tab inside popover
+    view.trigger.click();
+    view.controls.querySelector('[data-tab="api"]').click();
+    const apiForm = view.controls.querySelector("form");
+    assert(!apiForm.closest(".touch-youtube-translate__pane").hidden, "Clicking API tab must show the inline API settings form");
+    view.controls.querySelector('[data-tab="subtitles"]').click();
+    view.trigger.click();
+
     const priorLoads = captionLoads;
     const smartBox = [...view.host.querySelectorAll("label")].find((label) => label.textContent.includes("Smart segmentation")).querySelector("input");
     smartBox.checked = false;

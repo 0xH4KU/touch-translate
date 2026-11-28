@@ -41,7 +41,11 @@
   const PREFERENCES_KEY = "text-preferences-v1";
   const SUMMARY_CACHE_KEY = "summary-v1";
   const SUMMARY_CACHE_LIMIT = 40;
-  const SUMMARY_CONTENT_LIMIT = 4800;
+  const SUMMARY_CONTENT_LIMIT = 1800;
+  const LOCAL_CONTEXT_BEFORE_CHARS = 360;
+  const LOCAL_CONTEXT_AFTER_CHARS = 160;
+  const LOCAL_CONTEXT_HEADING_CHARS = 80;
+  const CARRY_CONTEXT_MAX_CHARS = 180;
   const NO_TRANSLATE_SENTINEL = "{{NO_TRANSLATION_NEEDED}}";
   const indicators = new WeakMap();
   const removingTranslations = new WeakSet();

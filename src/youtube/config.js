@@ -2,8 +2,6 @@
   const SCRIPT_PREFIX = "touch-youtube-translate";
   const CACHE_KEY = "youtube-cache-v1";
   const CACHE_LIMIT = 400;
-  const SUMMARY_CACHE_KEY = "youtube-summary-v1";
-  const SUMMARY_CACHE_LIMIT = 30;
   const PREFERENCES_KEY = "youtube-preferences-v1";
   const ERROR_DIALOG_CLASS = `${SCRIPT_PREFIX}__error`;
   const SETTINGS_DIALOG_CLASS = `${SCRIPT_PREFIX}__settings`;
@@ -28,7 +26,6 @@
   const MAX_CONCURRENT_TRANSLATE_BATCHES = 3;
   const TRANSLATE_BATCH_CHARS = 2400;
   const SEEK_SETTLE_MS = 200;
-  const VIDEO_SUMMARY_MAX_CHARS = 16000;
   const SUBTITLE_DISMISS_MS = 4000;
   const SUBTITLE_RETRY_BASE_MS = 2000;
   const YOUTUBE_BOTTOM_CONTROLS_SELECTOR =
@@ -41,14 +38,15 @@
     const saved = GM_getValue(PREFERENCES_KEY, {});
     const savedBottom = Number(saved?.bottom);
     const bottom = saved?.positionVersion === 1 || savedBottom !== 12 ? savedBottom : 0;
+    const savedOpacity = Number(saved?.backdropOpacity);
     return {
       enabled: saved?.enabled !== false,
       smart: saved?.smart !== false,
-      smartContext: saved?.smartContext === true,
       forceAi: saved?.forceAi === true,
       translationOnly: saved?.translationOnly === true,
       fontSize: Math.max(14, Math.min(36, Number(saved?.fontSize) || 22)),
       bottom: Math.max(0, Math.min(35, Number.isFinite(bottom) ? bottom : 0)),
+      backdropOpacity: Math.max(0, Math.min(0.95, Number.isFinite(savedOpacity) ? savedOpacity : 0.42)),
       positionVersion: 1,
     };
   }

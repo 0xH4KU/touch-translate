@@ -419,24 +419,57 @@ try {
   assert.equal(swapPara.textNodes[0].nodeValue, "Original English text.");
   assert.equal(swapPara.getAttribute("data-touch-translate-swapped"), null);
 
-  // Smart Context defaults OFF and respects privacy boundary
+  // Smart Context defaults OFF, respects privacy boundary, and uses hybrid local/non-blocking context when ON.
   assert.equal(api.loadTextPreferences().smartContext, false);
   assert.equal(api.loadTextPreferences().mode, "bilingual");
   document.title = "Confidential Page Title";
   const noCtxReq = api.requestTranslations(["Hello world"], reqSettings, { smartContext: false });
-  assert.ok(!JSON.parse(transport.options.data).messages[0].content.includes("Confidential Page Title"));
+  const noCtxBody = JSON.parse(transport.options.data);
+  assert.ok(!noCtxBody.messages[0].content.includes("Confidential Page Title"));
+  assert.ok(noCtxBody.messages[0].content.includes("translationese"));
+  assert.ok(!noCtxBody.messages[1].content.includes("[Context"));
   noCtxReq.abort();
   await assert.rejects(noCtxReq.promise, { name: "AbortError" });
 
   const ctxReq = api.requestTranslations(["Hello world"], reqSettings, {
     smartContext: true,
-    title: "Rust Ownership Guide",
+    title: "Ignored Confidential Title",
     summary: "Explains borrowing and lifetimes in Rust.",
+    heading: "Ownership Rules",
+    before: "Values have a single owner at a time.",
+    after: "When the owner goes out of scope, the value is dropped.",
   });
-  const ctxSys = JSON.parse(transport.options.data).messages[0].content;
-  assert.ok(ctxSys.includes("Rust Ownership Guide") && ctxSys.includes("Explains borrowing and lifetimes in Rust."));
+  const ctxPayload = JSON.parse(transport.options.data);
+  const ctxSys = ctxPayload.messages[0].content;
+  const ctxUser = ctxPayload.messages[1].content;
+  assert.ok(!ctxSys.includes("Explains borrowing") && !ctxSys.includes("Ignored Confidential Title"), "System prompt must stay static without dynamic context or title");
+  assert.ok(!ctxUser.includes("Ignored Confidential Title"), "Page title must never be sent");
+  assert.ok(ctxUser.includes("Topic: Explains borrowing and lifetimes in Rust."));
+  assert.ok(ctxUser.includes("Section: Ownership Rules"));
+  assert.ok(ctxUser.includes("Before: Values have a single owner at a time."));
+  assert.ok(ctxUser.includes("After: When the owner goes out of scope"));
   ctxReq.abort();
   await assert.rejects(ctxReq.promise, { name: "AbortError" });
+
+  // Local DOM context extraction gathers neighbor paragraphs + nearest heading with zero network requests
+  const ctxArticle = makeEl("article", { parentElement: body });
+  const ctxHeading = makeEl("h2", { innerText: "Memory Safety", parentElement: ctxArticle });
+  const ctxPrev = makeEl("p", { innerText: "Rust checks lifetimes at compile time.", parentElement: ctxArticle });
+  const ctxTarget = makeEl("p", { innerText: "Borrowing avoids unnecessary copies.", parentElement: ctxArticle });
+  const ctxNext = makeEl("p", { innerText: "References must always be valid.", parentElement: ctxArticle });
+  ctxArticle.children = [ctxHeading, ctxPrev, ctxTarget, ctxNext];
+  const localCtx = api.extractLocalBlockContext([{ kind: "element", element: ctxTarget }]);
+  assert.equal(localCtx.heading, "Memory Safety");
+  assert.ok(localCtx.before.includes("Rust checks lifetimes at compile time."));
+  assert.equal(localCtx.after, "References must always be valid.");
+
+  // Background summary forces minimal thinkingLevel and drops page title
+  const summaryReq = api.requestWebPageSummary("Short excerpt about Rust ownership.", { ...reqSettings, thinkingLevel: "high" });
+  const summaryPayload = JSON.parse(transport.options.data);
+  assert.equal(summaryPayload.reasoning_effort, "minimal");
+  assert.ok(!summaryPayload.messages[1].content.includes("Confidential Page Title"));
+  summaryReq.abort();
+  await assert.rejects(summaryReq.promise, { name: "AbortError" });
 
   // Prose inside clickable <button> is swipeable
   const proseBtn = makeEl("button", { innerText: "This mobile comment inside a button is long enough to swipe." });

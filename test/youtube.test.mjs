@@ -165,9 +165,11 @@ const merged = api.mergeBilingualCaptions(raw.slice(0, 4), [
 assert.equal(merged[0].text, "When we arrived we sat down.");
 assert.equal(merged[0].translation, "當我們到達時， 便坐了下來。");
 
-// 6. Smart Context default OFF & privacy check.
+// 6. Preferences (backdropOpacity default 0.42, no smartContext) & privacy check.
 delete storage["youtube-preferences-v1"];
-assert.equal(api.loadSubtitlePreferences().smartContext, false);
+const defaultPrefs = api.loadSubtitlePreferences();
+assert.equal("smartContext" in defaultPrefs, false);
+assert.equal(defaultPrefs.backdropOpacity, 0.42);
 
 const noCtxHandle = api.requestSubtitleTranslation({
   cues: ["Hello world."],
@@ -175,7 +177,6 @@ const noCtxHandle = api.requestSubtitleTranslation({
   contextAfter: ["Next"],
   videoTitle: "Secret Video Title",
   videoSummary: "Secret Summary",
-  smartContext: false,
 }, settings);
 const noCtxReq = JSON.parse(transport.options.data);
 assert.ok(!noCtxReq.messages[0].content.includes("Secret Video Title"));
@@ -184,20 +185,8 @@ assert.ok(noCtxReq.messages[1].content.includes("contextBefore"));
 noCtxHandle.abort();
 await assert.rejects(noCtxHandle.promise, { name: "AbortError" });
 
-const withCtxHandle = api.requestSubtitleTranslation({
-  cues: ["Hello world."],
-  videoTitle: "Physics Lecture",
-  videoSummary: "Quantum entanglement overview.",
-  smartContext: true,
-}, settings);
-const withCtxReq = JSON.parse(transport.options.data);
-assert.ok(withCtxReq.messages[0].content.includes("Physics Lecture"));
-assert.ok(withCtxReq.messages[0].content.includes("Quantum entanglement overview."));
-withCtxHandle.abort();
-await assert.rejects(withCtxHandle.promise, { name: "AbortError" });
-
 // 7. Concurrent segmentation + parallel 5-cue translation batches + initial-only playback hold (never pauses mid-video).
-const makeSession = (frags, { currentTime = 1.2, paused = true, smart = true, smartContext = false } = {}) => {
+const makeSession = (frags, { currentTime = 1.2, paused = true, smart = true } = {}) => {
   const video = {
     currentTime,
     playbackRate: 1,
@@ -222,15 +211,11 @@ const makeSession = (frags, { currentTime = 1.2, paused = true, smart = true, sm
     automatic: true,
     preSegmented: false,
     sourceLanguage: "en",
-    videoTitle: "My Talk",
-    videoSummary: "",
-    transcriptHash: smartContext ? "stable-transcript-hash" : "",
-    summaryAttempted: false,
     pauseWaitTimer: null,
     pausedForTranslation: false,
     resumingForTranslation: false,
     settings,
-    preferences: { smart, smartContext },
+    preferences: { smart },
     generation: 0,
     running: false,
     controller: new AbortController(),
@@ -354,7 +339,7 @@ assert.doesNotMatch(failing.error.message, /synthetic-subtitle-secret/);
     video: { currentTime: 0, playbackRate: 1, paused: true, addEventListener() {}, removeEventListener() {} },
     trigger: { dataset: {} }, toggle: { textContent: "", setAttribute() {} }, status: { dataset: {} },
     retry: {}, captions: {}, source: {}, translation: { dataset: {} }, host: { dataset: {} },
-    preferences: { enabled: true, smart: true, smartContext: false, forceAi: false, translationOnly: false },
+    preferences: { enabled: true, smart: true, forceAi: false, translationOnly: false },
   });
   await sandbox.startYoutubeSubtitles(true);
   assert.equal(sandbox.getSession(), null);

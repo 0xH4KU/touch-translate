@@ -36,112 +36,136 @@
   }
 
   function configureOcrSettings() {
+    if (typeof configureSettings === "function") {
+      return configureSettings({ initialTab: "ocr" });
+    }
     ocrSettingsPrompt ||= showOcrSettingsDialog().finally(() => {
       ocrSettingsPrompt = null;
     });
     return ocrSettingsPrompt;
   }
 
-  function showOcrSettingsDialog() {
+  function buildOcrSettingsForm(onClose) {
     const current = loadOcrSettings();
-    const dialog = document.createElement("dialog");
-    dialog.className = SETTINGS_DIALOG_CLASS;
-    dialog.dataset.touchTranslateUi = "";
-    dialog.setAttribute("aria-labelledby", `${SCRIPT_PREFIX}-ocr-title`);
     const form = document.createElement("form");
-    const title = document.createElement("h2");
-    title.id = `${SCRIPT_PREFIX}-ocr-title`;
-    title.textContent = `${SCRIPT_NAME} OCR settings`;
 
-    const field = (labelText, name, type) => {
-      const label = document.createElement("label");
-      const input = document.createElement(type === "select" ? "select" : "input");
-      input.id = `${SCRIPT_PREFIX}-ocr-${name}`;
-      input.name = name;
-      if (type !== "select") input.type = type;
-      input.autocomplete = "off";
-      input.spellcheck = false;
-      input.setAttribute("autocapitalize", "none");
-      label.htmlFor = input.id;
-      label.textContent = labelText;
-      label.append(input);
-      return { input, label };
+    const card = document.createElement("div");
+    card.className = `${SCRIPT_PREFIX}__card`;
+    const cardTitle = document.createElement("div");
+    cardTitle.className = `${SCRIPT_PREFIX}__card-title`;
+    cardTitle.textContent = "Text Box Detection (OCR)";
+
+    const providerField = document.createElement("div");
+    providerField.className = `${SCRIPT_PREFIX}__field`;
+    const providerLabel = document.createElement("span");
+    providerLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    providerLabel.textContent = "OCR provider";
+
+    const endpointField = document.createElement("label");
+    endpointField.className = `${SCRIPT_PREFIX}__field`;
+    endpointField.htmlFor = `${SCRIPT_PREFIX}-ocr-endpoint`;
+    const endpointLabel = document.createElement("span");
+    endpointLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    endpointLabel.textContent = "Azure endpoint";
+    const endpointInput = document.createElement("input");
+    endpointInput.id = `${SCRIPT_PREFIX}-ocr-endpoint`;
+    endpointInput.name = "endpoint";
+    endpointInput.type = "url";
+    endpointInput.value = current.endpoint;
+    endpointInput.placeholder = "https://<name>.cognitiveservices.azure.com";
+    endpointInput.autocomplete = "off";
+    endpointInput.spellcheck = false;
+    endpointInput.setAttribute("autocapitalize", "none");
+    endpointField.append(endpointLabel, endpointInput);
+
+    const keyField = document.createElement("label");
+    keyField.className = `${SCRIPT_PREFIX}__field`;
+    keyField.htmlFor = `${SCRIPT_PREFIX}-ocr-apiKey`;
+    const keyLabel = document.createElement("span");
+    keyLabel.className = `${SCRIPT_PREFIX}__sublabel`;
+    keyLabel.textContent = "OCR API key";
+    const keyInput = document.createElement("input");
+    keyInput.id = `${SCRIPT_PREFIX}-ocr-apiKey`;
+    keyInput.name = "apiKey";
+    keyInput.type = "password";
+    keyInput.placeholder = current.apiKey ? "Leave blank to keep current key" : "Enter OCR API key";
+    keyInput.autocomplete = "off";
+    keyInput.spellcheck = false;
+    keyInput.setAttribute("autocapitalize", "none");
+    keyField.append(keyLabel, createPasswordField(keyInput));
+
+    const syncFields = (val) => {
+      endpointField.hidden = val !== "azure";
+      keyField.hidden = val === "none";
     };
-    const provider = field("OCR provider", "provider", "select");
-    for (const [value, text] of [
-      ["none", "None (model predicts boxes)"],
-      ["google", "Google Cloud Vision"],
-      ["azure", "Azure AI Vision"],
-    ]) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = text;
-      provider.input.append(option);
-    }
-    provider.input.value = current.provider;
-    const endpoint = field("Azure endpoint", "endpoint", "url");
-    endpoint.input.value = current.endpoint;
-    endpoint.input.placeholder = "https://<name>.cognitiveservices.azure.com";
-    const apiKey = field("OCR API key", "apiKey", "password");
-    if (current.apiKey) apiKey.input.placeholder = "Leave blank to keep current key";
-    const syncFields = () => {
-      endpoint.label.hidden = provider.input.value !== "azure";
-      apiKey.label.hidden = provider.input.value === "none";
-    };
-    provider.input.addEventListener("change", syncFields);
-    syncFields();
+
+    const providerSeg = createSegmentedSelect(
+      "provider",
+      [
+        ["none", "None (AI)"],
+        ["google", "Google Vision"],
+        ["azure", "Azure Vision"],
+      ],
+      current.provider,
+      { id: `${SCRIPT_PREFIX}-ocr-provider`, onChange: syncFields },
+    );
+    providerField.append(providerLabel, providerSeg.wrap);
+    syncFields(current.provider);
+
+    card.append(cardTitle, providerField, endpointField, keyField);
 
     const error = document.createElement("p");
     error.dataset.error = "";
     error.setAttribute("role", "alert");
     error.hidden = true;
     const actions = document.createElement("div");
+    actions.className = `${SCRIPT_PREFIX}__dialog-actions`;
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.textContent = "Cancel";
     const save = document.createElement("button");
     save.type = "submit";
     save.dataset.action = "save";
-    save.textContent = "Save";
+    save.textContent = "Save OCR";
     actions.append(cancel, save);
-    form.append(title, provider.label, endpoint.label, apiKey.label, error, actions);
-    dialog.append(form);
-    (document.body || document.documentElement).append(dialog);
 
-    return new Promise((resolve) => {
-      let result = null;
-      const finish = () => {
-        dialog.remove();
-        resolve(result);
-      };
-      const closeDialog = () => {
-        if (typeof dialog.close === "function") dialog.close();
-        else finish();
-      };
-      cancel.addEventListener("click", closeDialog);
-      dialog.addEventListener("close", finish, { once: true });
-      form.addEventListener("submit", (event) => {
-        event.preventDefault();
-        try {
-          const sameProvider = provider.input.value === current.provider;
-          result = cleanOcrSettings({
-            provider: provider.input.value,
-            endpoint: endpoint.input.value,
-            // A stored key belongs to its provider; switching providers needs a new key.
-            apiKey: apiKey.input.value || (sameProvider ? current.apiKey : ""),
-          });
-          GM_setValue(OCR_SETTINGS_KEY, result);
-          closeDialog();
-          toast("OCR settings saved");
-        } catch (settingsError) {
-          error.textContent = errorMessageFor(settingsError);
-          error.hidden = false;
-        }
-      });
-      if (typeof dialog.showModal === "function") dialog.showModal();
-      else dialog.setAttribute("open", "");
-      provider.input.focus();
+    cancel.addEventListener("click", () => onClose?.(null));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      try {
+        const sameProvider = providerSeg.select.value === current.provider;
+        const result = cleanOcrSettings({
+          provider: providerSeg.select.value,
+          endpoint: endpointInput.value,
+          // A stored key belongs to its provider; switching providers needs a new key.
+          apiKey: keyInput.value || (sameProvider ? current.apiKey : ""),
+        });
+        GM_setValue(OCR_SETTINGS_KEY, result);
+        error.hidden = true;
+        onClose?.(result);
+        toast("OCR settings saved");
+      } catch (settingsError) {
+        error.textContent = errorMessageFor(settingsError);
+        error.hidden = false;
+      }
     });
+
+    form.append(card, error, actions);
+    return form;
+  }
+
+  function extraSettingsTabs() {
+    return [
+      {
+        id: "ocr",
+        label: "OCR",
+        buildPane: (closeDialog) => buildOcrSettingsForm(() => closeDialog()),
+      },
+    ];
+  }
+
+  function showOcrSettingsDialog() {
+    return showSettingsDialog({ initialTab: "ocr" });
   }
 
   function polygonToBox(points, width, height) {
