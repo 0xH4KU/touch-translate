@@ -12,10 +12,9 @@
   ]);
   const SUBTITLE_SIGN_RE = /^[[(♪]|^-\s|^>>/;
   const SENTENCE_BREAK_RE = /[,.。?？！!；;…؟۔\n]["'’”)]?$/u;
-  const TERMINAL_END_RE = /[.!?。！？…]["'’”)]?$/u;
   const PUNCT_ONLY_RE = /^[,.!?;:，。！？；：、…)'’"”\]}]+$/u;
-  const NOISE_ONLY_RE =
-    /^\[(?:music|applause|laughter|cheering|sighs?|groans?|silence|inaudible|音樂|音楽|拍手|笑声|笑聲)\]$|^[♪♫\s]+$/i;
+  const INLINE_NOISE_BRACKETS_RE = /\[[^\]]*\]|\([^)]*\)/g;
+  const MUSIC_NOTES_ONLY_RE = /[♪♫🎵🎶]/gu;
   const VTT_TIMING_RE = /^(\d+)\s*-->\s*(\d+)$/;
 
   function withCueFlag(cue, name, value) {
@@ -60,7 +59,7 @@
   }
 
   function isCjkSubtitleLanguage(language = "", sampleText = "") {
-    if (/^(?:zh|ja|ko|yue|wuu|nan|cmn)(?:$|[-_])/i.test(String(language || "").trim())) {
+    if (/^(?:zh|ja|ko|th|lo|km|my|yue|wuu|nan|cmn)(?:$|[-_])/i.test(String(language || "").trim())) {
       return true;
     }
     if (!language && sampleText) {
@@ -77,6 +76,20 @@
     return isCJK
       ? value.replace(/\s+/g, "").length
       : value.split(/\s+/).filter(Boolean).length;
+  }
+
+  function filterCaptionNoiseEvents(events) {
+    if (!Array.isArray(events)) return [];
+    return events.map((event) => {
+      if (!Array.isArray(event?.segs)) return event;
+      const filteredSegs = event.segs
+        .map((seg) => ({
+          ...seg,
+          utf8: typeof seg?.utf8 === "string" ? seg.utf8.replace(INLINE_NOISE_BRACKETS_RE, "") : "",
+        }))
+        .filter((seg) => seg.utf8.replace(MUSIC_NOTES_ONLY_RE, "").trim().length > 0);
+      return { ...event, segs: filteredSegs };
+    });
   }
 
   function detectYoutubeCaptionFormat(events) {
@@ -147,13 +160,13 @@
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       if (mainPosId !== undefined && ev.wpWinPosId !== mainPosId) continue;
-      if (!Array.isArray(ev?.segs) || !Number.isFinite(ev.tStartMs) || ev.tStartMs < 0) continue;
+      if (!Array.isArray(ev?.segs) || !ev.segs.length || !Number.isFinite(ev.tStartMs) || ev.tStartMs < 0) continue;
       const raw = ev.segs.map((s) => s.utf8 || "").join("");
       const text = normalizeCaptionText(
         format === "karaoke-stylized" ? raw.replace(/\//g, "") : raw,
         true,
       );
-      if (!text || NOISE_ONLY_RE.test(text)) continue;
+      if (!text) continue;
       const duration = ev.dDurationMs ?? (events[i + 1] ? events[i + 1].tStartMs - ev.tStartMs : 2000);
       if (!Number.isFinite(duration) || duration <= 0) continue;
       const prev = rawCues.at(-1);
@@ -228,7 +241,7 @@
 
     const flush = () => {
       const text = normalizeCaptionText(currentText, true);
-      if (text && !NOISE_ONLY_RE.test(text)) {
+      if (text) {
         const end = Math.max(currentStart + 1, lastSegEnd);
         const prev = result.at(-1);
         if (prev && prev.end > currentStart) prev.end = currentStart;
@@ -244,9 +257,7 @@
 
     for (const event of events) {
       if (!Number.isFinite(event?.tStartMs) || event.tStartMs < 0) continue;
-      const hasSpokenSegs =
-        Array.isArray(event.segs) &&
-        event.segs.some((seg) => typeof seg?.utf8 === "string" && seg.utf8.trim());
+      const hasSpokenSegs = Array.isArray(event.segs) && event.segs.length > 0;
 
       if (event.aAppend === 1 && !hasSpokenSegs) {
         if (currentText) {
@@ -319,9 +330,10 @@
       throw new Error("Invalid YouTube caption events.");
     }
 
-    const format = detectYoutubeCaptionFormat(data.events);
+    const filteredEvents = filterCaptionNoiseEvents(data.events);
+    const format = detectYoutubeCaptionFormat(filteredEvents);
     if (format === "animated" || format === "karaoke" || format === "karaoke-stylized") {
-      const special = parseAnimatedOrKaraokeEvents(data.events, format);
+      const special = parseAnimatedOrKaraokeEvents(filteredEvents, format);
       if (special.length) {
         return {
           fragments: special,
@@ -335,14 +347,11 @@
     const useAsrOffsets = automatic || format === "scrolling-asr";
     const fragments = [];
     const seen = new Map();
-    for (let eventIndex = 0; eventIndex < data.events.length; eventIndex++) {
-      const event = data.events[eventIndex];
-      const hasSpokenSegs =
-        Array.isArray(event?.segs) &&
-        event.segs.some((seg) => typeof seg?.utf8 === "string" && seg.utf8.trim());
-      if (!hasSpokenSegs) continue;
+    for (let eventIndex = 0; eventIndex < filteredEvents.length; eventIndex++) {
+      const event = filteredEvents[eventIndex];
+      if (!Array.isArray(event?.segs) || !event.segs.length) continue;
       if (!Number.isFinite(event.tStartMs) || event.tStartMs < 0) continue;
-      const nextEvent = data.events[eventIndex + 1];
+      const nextEvent = filteredEvents[eventIndex + 1];
       const durationMs =
         event.dDurationMs === undefined
           ? Number.isFinite(nextEvent?.tStartMs) && nextEvent.tStartMs > event.tStartMs
@@ -369,7 +378,7 @@
       pieces.forEach((piece, index) => {
         const speakerChange = /^(?:>>|-\s)/.test(piece.text.trim());
         const content = normalizeCaptionText(piece.text, hasWordOffsets);
-        if (!content || NOISE_ONLY_RE.test(content)) return;
+        if (!content) return;
         const start = event.tStartMs + piece.offset;
         const isLastPiece = index === pieces.length - 1;
         const end = isLastPiece
@@ -401,7 +410,7 @@
     const valid = combineCaptionItems(fragments);
     if (!valid.length) throw new Error("This video has no usable captions.");
     const scrolling =
-      format === "scrolling-asr" || automatic ? parseScrollingAsrEvents(data.events, language) : [];
+      format === "scrolling-asr" ? parseScrollingAsrEvents(filteredEvents, language) : [];
     return {
       fragments: valid,
       scrollingCues: scrolling.length ? scrolling : valid.map((f) => ({ ...f })),
@@ -477,8 +486,7 @@
     const keepBoundary = (left, right) =>
       right.start - left.end > PAUSE_TIMEOUT_MS ||
       SUBTITLE_SIGN_RE.test(right.text) ||
-      Boolean(right.speakerChange) ||
-      (TERMINAL_END_RE.test(left.text) && left.end - left.start >= MIN_STANDALONE_CUE_MS);
+      Boolean(right.speakerChange);
 
     const rebalanced = [];
     for (let i = 0; i < grouped.length; i++) {
@@ -542,13 +550,13 @@
         i += 1;
       }
       if (parts.length && Number.isFinite(s) && Number.isFinite(e)) {
-        cues.push({ s, e, t: parts.join(" ") });
+        cues.push({ s, e, t: parts.join("\n") });
       }
     }
     return cues;
   }
 
-  function snapTimestamp(value, candidates, maxDeltaMs = 250) {
+  function snapTimestamp(value, candidates, maxDeltaMs = 300) {
     let best = null;
     let bestDiff = Infinity;
     for (const candidate of candidates) {
@@ -565,53 +573,61 @@
     if (!Array.isArray(windowFragments) || !windowFragments.length) return [];
     let rawText = String(content || "")
       .trim()
-      .replace(/^```(?:json|vtt)?\s*/i, "")
-      .replace(/\s*```$/, "");
+      .replace(/```(?:vtt|json)?\r?\n?/gi, "")
+      .replace(/```/g, "")
+      .trim();
     const thinkMatch = /<\/think>([\s\S]*)/i.exec(rawText);
     if (thinkMatch) rawText = thinkMatch[1].trim();
     if (!rawText) throw responseFormatError("The AI segmentation output was empty.", rawText);
 
-    let parsedCues = null;
-    try {
-      const json = JSON.parse(rawText);
-      if (Array.isArray(json?.cues)) parsedCues = json.cues;
-      else if (Array.isArray(json)) parsedCues = json;
-    } catch {
-      parsedCues = parseSimplifiedVttCues(rawText);
+    let parsedCues = parseSimplifiedVttCues(rawText);
+    if (!parsedCues.length) {
+      try {
+        const json = JSON.parse(rawText);
+        if (Array.isArray(json?.cues)) parsedCues = json.cues;
+        else if (Array.isArray(json)) parsedCues = json;
+      } catch {
+        parsedCues = [];
+      }
     }
     if (!Array.isArray(parsedCues) || !parsedCues.length) {
       throw responseFormatError("The AI segmentation response contained no cues.", rawText);
     }
 
+    const winStart = windowFragments[0].start;
+    const winEnd = windowFragments.at(-1).end;
     const starts = [...new Set(windowFragments.map((f) => f.start))].sort((a, b) => a - b);
     const ends = [...new Set(windowFragments.map((f) => f.end))].sort((a, b) => a - b);
     const speakerStarts = new Set(windowFragments.filter((f) => f.speakerChange).map((f) => f.start));
 
     const cues = [];
     for (const item of parsedCues) {
-      const text = normalizeText(item?.t ?? item?.text ?? "");
+      const text = normalizeCaptionText(item?.t ?? item?.text ?? "", false);
       const rawS = Number(item?.s ?? item?.start);
       const rawE = Number(item?.e ?? item?.end);
-      if (!text || !Number.isFinite(rawS) || !Number.isFinite(rawE)) {
+      if (!text || !Number.isFinite(rawS) || !Number.isFinite(rawE) || rawE <= rawS) {
         throw responseFormatError("AI segmentation cue is missing valid s/e/t fields.", rawText);
       }
-      const start = snapTimestamp(rawS, starts, 250);
-      if (start === null) {
-        throw responseFormatError("AI segmentation start timestamp did not match source fragment bounds.", rawText);
+      if (rawS < winStart - 5000 || rawE > winEnd + 5000) {
+        throw responseFormatError("AI segmentation timestamp is outside the window bounds.", rawText);
       }
+      const snappedS = snapTimestamp(rawS, starts, 300);
+      const start = snappedS !== null ? snappedS : Math.max(winStart, Math.min(winEnd - 1, Math.round(rawS)));
       const validEnds = ends.filter((v) => v > start);
-      const end = snapTimestamp(rawE, validEnds, 250);
-      if (end === null || end <= start) {
-        throw responseFormatError("AI segmentation end timestamp did not match source fragment bounds.", rawText);
-      }
+      const snappedE = snapTimestamp(rawE, validEnds, 300);
+      const end = snappedE !== null ? snappedE : Math.max(start + 1, Math.min(winEnd, Math.round(rawE)));
+      if (end <= start) continue;
       cues.push(withCueFlag({ start, end, text }, "speakerChange", speakerStarts.has(start)));
+    }
+    if (!cues.length) {
+      throw responseFormatError("AI segmentation produced no valid cues.", rawText);
     }
 
     const sourceNorm = comparableText(windowFragments.map((f) => f.text).join(""));
     const segNorm = comparableText(cues.map((c) => c.text).join(""));
     if (
       sourceNorm.length >= 12 &&
-      (segNorm.length < sourceNorm.length * 0.55 || segNorm.length > sourceNorm.length * 1.85)
+      (segNorm.length < sourceNorm.length * 0.5 || segNorm.length > sourceNorm.length * 2.0)
     ) {
       throw responseFormatError("Segmented cues diverged significantly from source length.", rawText);
     }
@@ -633,56 +649,67 @@
     return translationCacheKey(
       `${language || ""}\u0000${formatFragmentsForAi(windowFragments)}`,
       settings,
-      "youtube-seg-v6",
+      "youtube-seg-v7",
     );
   }
 
   function requestAiSegmentation(windowFragments, language, settings) {
-    const sample = windowFragments.slice(0, 10).map((f) => f.text).join(" ");
-    const isCJK = isCjkSubtitleLanguage(language, sample);
     const systemPrompt = [
-      "You are a subtitle segmentation expert. Regroup word/phrase subtitle fragments into natural, readable sentence-based cues in the ORIGINAL language while keeping exact YouTube timestamps.",
-      "Rules (in strict priority order):",
-      `1. Length limit: Keep each cue at most ${MAX_CUE_WORDS} words (or ${MAX_CUE_CHARS_CJK} characters for CJK/no-space scripts). Split long sentences at natural clause boundaries. Leave any single fragment that already exceeds the limit on its own unchanged.`,
-      `2. Hard silence boundary: When next.s - prev.e > ${PAUSE_TIMEOUT_MS} ms, NEVER merge them into one cue.`,
-      `3. Minimum display duration: Never leave a cue shorter than ${MIN_STANDALONE_CUE_MS} ms (e - s) standing alone; merge it into its grammatical neighbor across a gap <= ${PAUSE_TIMEOUT_MS} ms (even if slightly over the length limit).`,
-      "4. Complete thoughts: Within the length limit, group incomplete clauses and pronouns with the clause that completes them.",
-      "5. Exact timestamps: For EACH cue, 's' MUST be the exact 's' of its first fragment and 'e' MUST be the exact 'e' of its last fragment. NEVER invent timestamps or use the next cue's 's' as 'e'.",
-      "6. Faithfulness & formatting: Do NOT translate, summarize, or omit any words. Add natural punctuation (. ? ! ,) and capitalization in the original language.",
-      'Example (EN): Input [{"s":134200,"e":134760,"t":"Moses"},{"s":134760,"e":136160,"t":"had died"},{"s":136160,"e":136270,"t":"I"},{"s":136280,"e":138160,"t":"thought so"}] -> {"cues":[{"s":134200,"e":136160,"t":"Moses had died."},{"s":136160,"e":138160,"t":"I thought so."}]}.',
-      'Example (CJK): Input [{"s":1000,"e":3500,"t":"前回の試合かなり"},{"s":4200,"e":4400,"t":"2"},{"s":4400,"e":7200,"t":"回目が強い"}] -> {"cues":[{"s":1000,"e":3500,"t":"前回の試合かなり"},{"s":4200,"e":7200,"t":"2回目が強い"}]}.',
-      'Return JSON: {"cues":[{"s":1000,"e":2500,"t":"Sentence one."}]}.',
-    ].join(" ");
+      "You are a subtitle segmentation expert. Convert word-level subtitle fragments into sentence-based simplified VTT cues with millisecond timestamps.",
+      "",
+      "## Input",
+      'JSON array: [{"s":1000,"e":1200,"t":"hello"},{"s":1200,"e":1500,"t":"world"}] where s=start ms, e=end ms, t=text.',
+      "",
+      "## Output",
+      "Return ONLY simplified VTT with integer millisecond timestamps (no explanations):",
+      "WEBVTT",
+      "",
+      "1000 --> 1500",
+      "Hello world.",
+      "",
+      "## Rules (strict priority — earlier rules always win)",
+      `1. Length limit: At most ${MAX_CUE_WORDS} words per cue (or ${MAX_CUE_CHARS_CJK} characters for Chinese, Japanese, Korean, and unspaced scripts).`,
+      "   - Never merge fragments past this limit, even if a clause stays incomplete.",
+      "   - Split long sentences at natural clause boundaries (comma, conjunction, pause) so halves stay balanced.",
+      "   - If a single input fragment already exceeds the limit on its own, output it unchanged with its own s and e.",
+      `   - Hard silence boundary: When next.s - prev.e > ${PAUSE_TIMEOUT_MS} ms, NEVER put them in the same cue.`,
+      `   - Brief-cue exception: A cue lasting less than ${MIN_STANDALONE_CUE_MS} ms (e - s) must NOT stand alone — merge it into the neighboring cue it belongs to grammatically across a gap <= ${PAUSE_TIMEOUT_MS} ms, even if that slightly exceeds the length limit.`,
+      "2. Complete thoughts: Within the length limit, group incomplete clauses (conditions, subjects, conjunctions) with what completes them.",
+      "3. Exact timestamps: For each cue, use the exact 's' of its FIRST input fragment as start, and the exact 'e' of its LAST input fragment as end. Never use the next cue's start as end.",
+      "4. Add natural punctuation (. ? ! ,) and capitalization in the ORIGINAL language. Do NOT translate or omit any input fragments.",
+      "",
+      "## Example 1 (Exact Timestamp Alignment)",
+      'Input: [{"s":134200,"e":134760,"t":"Moses"},{"s":134760,"e":135160,"t":"had"},{"s":135160,"e":136160,"t":"died"},{"s":136160,"e":136270,"t":"I"},{"s":136280,"e":138160,"t":"thought so"}]',
+      "Output:",
+      "WEBVTT",
+      "",
+      "134200 --> 136160",
+      "Moses had died.",
+      "",
+      "136160 --> 138160",
+      "I thought so.",
+      "",
+      "## Example 2 (Over-limit Single Fragment + Brief Cue Join)",
+      'Input: [{"s":1000,"e":4000,"t":"前回の試合よりもさらに展開が早くてレベル"},{"s":5200,"e":5400,"t":"2"},{"s":5400,"e":8200,"t":"やからね。ダメージがかなり強いと思う。"}]',
+      "Output:",
+      "WEBVTT",
+      "",
+      "1000 --> 4000",
+      "前回の試合よりもさらに展開が早くてレベル",
+      "",
+      "5200 --> 8200",
+      "2やからね。ダメージがかなり強いと思う。",
+    ].join("\n");
     const payload = formatFragmentsForAi(windowFragments);
-    const userContent = `Re-segment these ${isCJK ? "CJK " : ""}subtitle fragments (${language || "auto"}):\n${payload}`;
+    const userContent = `Re-segment these subtitles:\n\n${payload}`;
     return sendProviderRequest(settings, {
-      expectedFormat: '{"cues":[{"s":1000,"e":2500,"t":"Sentence one."}]}',
-      schemaName: "youtube_segmentation",
-      allowGenericSchemaFallback: true,
+      expectedFormat: "WEBVTT\n\n1000 --> 2500\nSentence one.",
+      schemaName: "youtube_segmentation_vtt",
+      plainText: true,
       systemPrompt,
       userContent,
       geminiParts: [{ text: userContent }],
       parseResponse: (content) => reconcileSegmentedCues(content, windowFragments, language),
-      schema: {
-        type: "object",
-        properties: {
-          cues: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                s: { type: "integer" },
-                e: { type: "integer" },
-                t: { type: "string" },
-              },
-              required: ["s", "e", "t"],
-              additionalProperties: false,
-            },
-          },
-        },
-        required: ["cues"],
-        additionalProperties: false,
-      },
     });
   }
 
@@ -821,7 +848,7 @@
     return translationCacheKey(
       contextKey ? `${contextKey}\u0000${text}` : text,
       settings,
-      "youtube-cue-v4",
+      "youtube-cue-v5",
     );
   }
 
@@ -836,12 +863,20 @@
     const videoSummary = smartContext ? input?.videoSummary || "" : "";
 
     const systemParts = [
-      translationRulesFor(settings.targetLanguage),
-      `Translate each cue in "cues" into natural, concise, readable ${settings.targetLanguage} subtitles.`,
-      "Keep the exact array length and 1-to-1 correspondence with the input \"cues\" array; never merge, split, or drop slots.",
-      "Each item in \"cues\" may be a short phrase from continuous speech; translate ONLY the spoken content of that cue so it matches what is being said at that moment—never pull meaning from contextAfter into an earlier cue or repeat content already translated in contextBefore.",
-      "contextBefore and contextAfter are read-only neighboring cues for sentence continuity and pronoun resolution; never translate or include them in \"translations\".",
+      `You are a professional native ${settings.targetLanguage} subtitle translator.`,
+      `Follow idiomatic regional phrasing and script (${settings.targetLanguage}; zh-TW means idiomatic Taiwan Traditional Chinese).`,
+      "Rules:",
+      "1. Output only the JSON translations array matching the exact input length and 1-to-1 slot order.",
+      "2. Keep subtitle timing alignment natural by matching each segment's own boundaries and spoken flow.",
+      "3. Preserve speaker intent, tone, humor, negation, proper nouns, numbers, and code.",
+      `4. Translate every segment into ${settings.targetLanguage}, even when it is part of a sentence that continues in the next segment. Never leave foreign prose untranslated.`,
+      "5. Each segment gets its own translation. Do not merge segments or move words between adjacent segments.",
     ];
+    if (contextBefore.length || contextAfter.length) {
+      systemParts.push(
+        "contextBefore and contextAfter are read-only neighboring lines for pronoun/term continuity; never translate or include them in \"translations\".",
+      );
+    }
     if (smartContext && (videoTitle || videoSummary)) {
       const meta = [
         videoTitle ? `Video title: ${videoTitle}` : "",
@@ -849,9 +884,7 @@
       ]
         .filter(Boolean)
         .join(" ");
-      systemParts.push(
-        `Video context (use silently only to guide terminology, proper nouns, and tone): ${meta}`,
-      );
+      systemParts.push(`Video metadata for context awareness: ${meta}`);
     }
     systemParts.push('Return JSON: {"translations":["..."]}.');
 

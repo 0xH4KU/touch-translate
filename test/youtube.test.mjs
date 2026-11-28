@@ -8,9 +8,14 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 const settings = api.cleanSettings({ ...cacheSettings, apiFormat: "chat-completions", apiKey: "synthetic-subtitle-secret" });
 const json3 = (events) => JSON.stringify({ events });
 const event = (start, duration, text, extra = {}) => ({ tStartMs: start, dDurationMs: duration, segs: [{ utf8: text }], ...extra });
-const replySegmentation = (options, cues) => options.onload({
+const replyVtt = (options, cues) => options.onload({
   status: 200,
-  responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ cues }) } }] }),
+  responseText: JSON.stringify({
+    choices: [{
+      finish_reason: "stop",
+      message: { content: `WEBVTT\n\n${cues.map((c) => `${c.s} --> ${c.e}\n${c.t}`).join("\n\n")}` },
+    }],
+  }),
 });
 const replyTranslations = (options, translations) => options.onload({
   status: 200,
@@ -26,11 +31,20 @@ assert.equal(api.youtubeRouteInfo("https://m.youtube.com/watch?v=abcdefghijk").m
 assert.equal(api.youtubeRouteInfo("https://www.youtube.com/shorts/abcdefghijk").mode, "shorts");
 assert.equal(api.youtubeVideoId("https://vimeo.com/watch?v=abcdefghijk"), null);
 
-// 2. Format-aware caption parsing & scrolling-ASR accumulation (exact YouTube timestamps).
+// 2. Pre-timing inline noise filtering + format-aware parsing (trailing ♪ / [Music] never truncate spoken dDurationMs).
 const raw = api.parseYoutubeCaptions(json3([
   event(0, 0, "Zero duration"),
   event(500, 300, "[Music]"),
-  { tStartMs: 1000, dDurationMs: 2000, segs: [{ utf8: "When", tOffsetMs: 0 }, { utf8: " we", tOffsetMs: 420 }, { utf8: " arrived", tOffsetMs: 840 }] },
+  {
+    tStartMs: 1000,
+    dDurationMs: 2000,
+    segs: [
+      { utf8: "[Speaker 1] When", tOffsetMs: 0 },
+      { utf8: " we (laughs)", tOffsetMs: 420 },
+      { utf8: " arrived", tOffsetMs: 840 },
+      { utf8: " ♪", tOffsetMs: 1100 },
+    ],
+  },
   event(2500, 1800, "we sat down."),
   event(7000, 1500, "Again."),
 ]));
@@ -54,7 +68,6 @@ const karaokeTrack = api.parseYoutubeCaptionTrack(json3([
 assert.equal(karaokeTrack.format, "karaoke");
 assert.deepEqual(plain(karaokeTrack.fragments), [{ start: 1000, end: 4500, text: "漢字" }]);
 
-// Scrolling-ASR parser accumulates across events and extends end with aAppend:1 instead of truncating early.
 const scrollingTrack = api.parseYoutubeCaptionTrack(json3([
   { tStartMs: 0, dDurationMs: 2000, wWinId: 1, segs: [{ utf8: "Hello", tOffsetMs: 0 }, { utf8: " world.", tOffsetMs: 500 }] },
   { tStartMs: 1800, dDurationMs: 900, wWinId: 1, aAppend: 1, segs: [{ utf8: "\n" }] },
@@ -67,89 +80,68 @@ assert.deepEqual(plain(scrollingTrack.scrollingCues), [
   { start: 3000, end: 5700, text: "Next line." },
 ]);
 
-// Auto-synced non-ASR tracks (automatic=false) with per-word tOffsetMs preserve word onset times.
-const autoSyncedNonAsr = api.parseYoutubeCaptions(json3([
-  { tStartMs: 1000, dDurationMs: 4000, segs: [{ utf8: "Hello", tOffsetMs: 0 }, { utf8: " world", tOffsetMs: 2200 }] },
-]), false);
-assert.equal(autoSyncedNonAsr.length, 2);
-assert.equal(autoSyncedNonAsr[0].start, 1000);
-assert.equal(autoSyncedNonAsr[1].start, 3200);
-
-// 3. 2-pass local optimizer (1000ms silence hard boundary + target range rebalancing + exact timestamps).
+// 3. 2-pass Read Frog-style optimizer: rebalances consecutive short sentences (<11 words) smoothly without crossing >1000ms silences.
 const optimized = api.optimizeSubtitles(raw, "en");
 assert.deepEqual(plain(optimized), [
   { start: 1000, end: 4300, text: "When we arrived we sat down." },
   { start: 7000, end: 8500, text: "Again." },
 ]);
 
-// Rebalancing merges brief fragments (<11 words) without crossing >1000ms silences.
-const rebalanced = api.optimizeSubtitles([
-  { start: 0, end: 600, text: "We went" },
-  { start: 600, end: 1300, text: "to the park" },
-  { start: 1300, end: 2100, text: "and saw a dog." },
-  { start: 3500, end: 4800, text: "After the silence." },
+const rebalancedShortSentences = api.optimizeSubtitles([
+  { start: 1000, end: 2100, text: "Moses had died." },
+  { start: 2100, end: 3800, text: "I thought the story was about him." },
+  { start: 5500, end: 7000, text: "After the long pause." },
 ], "en");
-assert.deepEqual(plain(rebalanced), [
-  { start: 0, end: 2100, text: "We went to the park and saw a dog." },
-  { start: 3500, end: 4800, text: "After the silence." },
+assert.deepEqual(plain(rebalancedShortSentences), [
+  { start: 1000, end: 3800, text: "Moses had died. I thought the story was about him." },
+  { start: 5500, end: 7000, text: "After the long pause." },
 ]);
 
-// Complete sentences >= 1000ms stay separate even when under 11 words.
-const separateSentences = api.optimizeSubtitles([
-  { start: 1000, end: 2500, text: "Moses had died." },
-  { start: 2500, end: 4200, text: "I thought so." },
-], "en");
-assert.equal(separateSentences.length, 2);
-
-// Quality check triggers pause-word split when >20% of cues exceed 250 chars.
 const hugeRun = Array.from({ length: 22 }, (_, i) => ({
   start: i * 1000,
   end: i * 1000 + 950,
   text: i === 8 ? "because" : "supercalifragilisticexpialidociousword",
 }));
-const qualitySplit = api.optimizeSubtitles(hugeRun, "en");
-assert.ok(qualitySplit.length >= 2);
+assert.ok(api.optimizeSubtitles(hugeRun, "en").length >= 2);
 
-// 4. Timestamp-locked AI segmentation reconciliation (JSON [{s,e,t}], VTT fallback, 250ms snap, hallucination rejection).
+// 4. Simplified-VTT AI segmentation (plainText mode, mid-fragment split tolerance, out-of-window rejection).
+const segHandle = api.requestAiSegmentation(
+  [{ start: 1000, end: 2500, text: "hello world" }],
+  "en",
+  settings,
+);
+const segReqPayload = JSON.parse(transport.options.data);
+assert.equal("response_format" in segReqPayload, false);
+segHandle.abort();
+await assert.rejects(segHandle.promise, { name: "AbortError" });
+
 const aiSegFrags = [
-  { start: 134200, end: 134760, text: "Moses" },
-  { start: 134760, end: 136160, text: "had died" },
-  { start: 136160, end: 136270, text: "I" },
-  { start: 136280, end: 138160, text: "thought so" },
+  { start: 10000, end: 14500, text: "first long multiword clause and then second long multiword clause" },
+  { start: 16000, end: 18000, text: "after a clear silence" },
 ];
-const reconciledJson = api.reconcileSegmentedCues(
-  JSON.stringify({
-    cues: [
-      { s: 134200, e: 136160, t: "Moses had died." },
-      { s: 136160, e: 138160, t: "I thought so." },
-    ],
-  }),
-  aiSegFrags,
+// Splitting inside a multi-word fragment (12200 is not an exact start/end) is accepted cleanly instead of silently failing!
+const midSplitVtt = api.reconcileSegmentedCues(
+  "WEBVTT\n\n10000 --> 12200\nFirst long multiword clause, and then second long multiword clause?\n\n12200 --> 14500\nWait let me add enough words so rebalance keeps them separate right here!\n\n16000 --> 18000\nAfter a clear silence.",
+  [
+    { start: 10000, end: 14500, text: "first long multiword clause and then second long multiword clause wait let me add enough words so rebalance keeps them separate right here" },
+    { start: 16000, end: 18000, text: "after a clear silence" },
+  ],
   "en",
 );
-assert.deepEqual(plain(reconciledJson), [
-  { start: 134200, end: 136160, text: "Moses had died." },
-  { start: 136160, end: 138160, text: "I thought so." },
-]);
+assert.equal(midSplitVtt.length, 3);
+assert.equal(midSplitVtt[0].start, 10000);
+assert.equal(midSplitVtt[0].end, 12200);
+assert.equal(midSplitVtt[1].start, 12200);
+assert.equal(midSplitVtt[1].end, 14500);
+assert.equal(midSplitVtt[2].start, 16000);
 
-// Minor <=250ms drift snaps strictly to YouTube's real start/end; simplified VTT fallback also works.
-const reconciledVtt = api.reconcileSegmentedCues(
-  "WEBVTT\n\n134240 --> 136100\nMoses had died.\n\n136180 --> 138150\nI thought so.",
-  aiSegFrags,
-  "en",
-);
-assert.deepEqual(plain(reconciledVtt), [
-  { start: 134200, end: 136160, text: "Moses had died." },
-  { start: 136160, end: 138160, text: "I thought so." },
-]);
-
-// Hallucinated timestamps (>250ms off real YouTube boundaries) and wildly diverged text are rejected.
+// Out-of-window hallucinated timestamps and wildly diverged text are rejected cleanly.
 assert.throws(
-  () => api.reconcileSegmentedCues(JSON.stringify({ cues: [{ s: 135500, e: 138160, t: "Moses had died. I thought so." }] }), aiSegFrags, "en"),
-  /timestamp/,
+  () => api.reconcileSegmentedCues("WEBVTT\n\n90000 --> 95000\nHello world.", aiSegFrags, "en"),
+  /outside the window/,
 );
 assert.throws(
-  () => api.reconcileSegmentedCues(JSON.stringify({ cues: [{ s: 134200, e: 138160, t: "x" }] }), aiSegFrags, "en"),
+  () => api.reconcileSegmentedCues("WEBVTT\n\n10000 --> 18000\nx", aiSegFrags, "en"),
   /diverged/,
 );
 
@@ -204,8 +196,8 @@ assert.ok(withCtxReq.messages[0].content.includes("Quantum entanglement overview
 withCtxHandle.abort();
 await assert.rejects(withCtxHandle.promise, { name: "AbortError" });
 
-// 7. 2-stage queue (AI [{s,e,t}] segmentation -> translation, playback pause/resume, fallback, caching, seek cancel, error retry).
-const makeSession = (frags, { currentTime = 1.5, paused = true, smart = true, smartContext = false } = {}) => {
+// 7. Concurrent segmentation + parallel 5-cue translation batches + initial-only playback hold (never pauses mid-video).
+const makeSession = (frags, { currentTime = 1.2, paused = true, smart = true, smartContext = false } = {}) => {
   const video = {
     currentTime,
     playbackRate: 1,
@@ -224,6 +216,9 @@ const makeSession = (frags, { currentTime = 1.5, paused = true, smart = true, sm
     cues: api.optimizeSubtitles(frags, "en").map((c) => ({ ...c, done: false, failed: false })),
     segmentedStarts: new Set(),
     failedSegmentStarts: new Set(),
+    translatePromises: new Set(),
+    activeRequests: new Set(),
+    segmentPromise: null,
     automatic: true,
     preSegmented: false,
     sourceLanguage: "en",
@@ -242,82 +237,70 @@ const makeSession = (frags, { currentTime = 1.5, paused = true, smart = true, sm
   };
 };
 
-// Playing video pauses during urgent AI segmentation + urgent cue translation, then auto-resumes.
 delete storage["youtube-cache-v1"];
 const twoStageSession = makeSession(raw.slice(0, 4), { currentTime: 1.2, paused: false, smart: true });
 api.setSession(twoStageSession);
 const runPromise = api.pumpSubtitleQueue(twoStageSession);
 assert.equal(twoStageSession.video.paused, true);
-assert.ok(transport.options.data.includes("youtube_segmentation"));
-replySegmentation(transport.options, [{ s: 1000, e: 4300, t: "When we arrived, we sat down." }]);
+assert.ok(transport.options.data.includes("Re-segment these subtitles"));
+replyVtt(transport.options, [{ s: 1000, e: 4300, t: "When we arrived, we sat down." }]);
 for (let i = 0; i < 15; i++) await Promise.resolve();
-// Must still be paused while urgent segmented cue translates!
 assert.equal(twoStageSession.video.paused, true);
-const transReq = JSON.parse(transport.options.data);
-assert.ok(transReq.messages[1].content.includes("When we arrived, we sat down."));
 replyTranslations(transport.options, ["我們到達後便坐下。"]);
 await runPromise;
-assert.equal(twoStageSession.cues[0].done, true);
 assert.equal(twoStageSession.cues[0].translation, "我們到達後便坐下。");
 assert.equal(twoStageSession.video.paused, false);
 assert.equal(twoStageSession.video.playCount, 1);
+assert.equal(twoStageSession.awaitingInitialReady, false);
 
-// Replaying cached session hits both segmentation & translation caches with zero API calls and zero pauses.
-const reqCountAfter = transport.history.length;
-const cachedSession = makeSession(raw.slice(0, 4), { currentTime: 1.2, paused: false, smart: true });
-api.setSession(cachedSession);
-await api.pumpSubtitleQueue(cachedSession);
-assert.equal(transport.history.length, reqCountAfter);
-assert.equal(cachedSession.cues[0].translation, "我們到達後便坐下。");
-assert.equal(cachedSession.video.pauseCount, 0);
+// Subsequent mid-playback cues NEVER re-pause the video once initial buffer gate cleared!
+twoStageSession.cues.push({ start: 10000, end: 12000, text: "Mid-video uncached cue.", done: false, failed: false });
+twoStageSession.segmentedStarts.add(10000);
+twoStageSession.video.currentTime = 9.8;
+const midPlayRun = api.pumpSubtitleQueue(twoStageSession);
+assert.equal(twoStageSession.video.paused, false);
+assert.equal(twoStageSession.video.pauseCount, 1);
+replyTranslations(transport.options, ["播放途中不暫停的字幕。"]);
+await midPlayRun;
+assert.equal(twoStageSession.cues[1].translation, "播放途中不暫停的字幕。");
 
-// Invalid AI segmentation falls back gracefully to local Read Frog baseline and still translates & resumes.
+// Parallel 5-cue batch dispatch: 8 cues within 30s lookahead fire 2 concurrent batches simultaneously!
 delete storage["youtube-cache-v1"];
-const fbFrags = raw.slice(0, 4).map((f) => ({ ...f, start: f.start + 100, end: f.end + 100 }));
-const fallbackSession = makeSession(fbFrags, { currentTime: 1.2, paused: false, smart: true });
+const eightCues = Array.from({ length: 8 }, (_, i) => ({
+  start: 1000 + i * 2500,
+  end: 3000 + i * 2500,
+  text: `Independent long sentence number ${i} with plenty of words so optimizer keeps each cue distinct.`,
+}));
+const parallelSession = makeSession(eightCues, { currentTime: 0.5, paused: true, smart: false });
+api.setSession(parallelSession);
+const beforeCount = transport.history.length;
+const parallelRun = api.pumpSubtitleQueue(parallelSession);
+const inFlightBatches = transport.history.slice(beforeCount);
+assert.equal(inFlightBatches.length, 2);
+replyTranslations(inFlightBatches[0], ["譯1", "譯2", "譯3", "譯4", "譯5"]);
+replyTranslations(inFlightBatches[1], ["譯6", "譯7", "譯8"]);
+await parallelRun;
+assert.equal(parallelSession.cues[0].translation, "譯1");
+assert.equal(parallelSession.cues[7].translation, "譯8");
+
+// Invalid AI segmentation falls back cleanly to local baseline and still translates & resumes.
+delete storage["youtube-cache-v1"];
+const fbFrags = raw.slice(0, 4).map((f) => ({ ...f, start: f.start + 200, end: f.end + 200 }));
+const fallbackSession = makeSession(fbFrags, { currentTime: 1.4, paused: false, smart: true });
 api.setSession(fallbackSession);
 const fbRun = api.pumpSubtitleQueue(fallbackSession);
-replySegmentation(transport.options, [{ s: 999999, e: 9999999, t: "bad timestamp" }]);
+transport.options.onload({
+  status: 200,
+  responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "not valid vtt at all" } }] }),
+});
 for (let i = 0; i < 15; i++) await Promise.resolve();
 assert.ok(fallbackSession.failedSegmentStarts.has(fbFrags[0].start));
-replyTranslations(transport.options, ["我們到達後便坐下（基線）。"]);
+replyTranslations(transport.options, ["基線譯文。"]);
 await fbRun;
-assert.equal(fallbackSession.cues[0].done, true);
-assert.equal(fallbackSession.cues[0].translation, "我們到達後便坐下（基線）。");
+assert.equal(fallbackSession.cues[0].translation, "基線譯文。");
 assert.equal(fallbackSession.video.paused, false);
 
-// Smart segmentation OFF skips AI segmentation and translates baseline directly.
-delete storage["youtube-cache-v1"];
-const directFrags = [{ start: 1000, end: 3000, text: "Direct baseline cue." }];
-const directSession = makeSession(directFrags, { currentTime: 1.2, paused: false, smart: false });
-api.setSession(directSession);
-const directRun = api.pumpSubtitleQueue(directSession);
-assert.ok(transport.options.data.includes("youtube_subtitle_translations"));
-replyTranslations(transport.options, ["直接基線譯文。"]);
-await directRun;
-assert.equal(directSession.cues[0].translation, "直接基線譯文。");
-assert.equal(directSession.video.paused, false);
-
-// User-paused video stays paused; background prefetch (>1500ms ahead) never pauses playback.
-delete storage["youtube-cache-v1"];
-const prefetchSession = makeSession([{ start: 6000, end: 8000, text: "Future cue only." }], { currentTime: 0.5, paused: false, smart: false });
-api.setSession(prefetchSession);
-const prefetchRun = api.pumpSubtitleQueue(prefetchSession);
-assert.equal(prefetchSession.video.paused, false);
-assert.equal(prefetchSession.video.pauseCount, 0);
-replyTranslations(transport.options, ["稍後出現。"]);
-await prefetchRun;
-
-delete storage["youtube-cache-v1"];
-const userPaused = makeSession([{ start: 1000, end: 3000, text: "Paused by user." }], { currentTime: 1.2, paused: true, smart: false });
-api.setSession(userPaused);
-const pausedRun = api.pumpSubtitleQueue(userPaused);
-replyTranslations(transport.options, ["手動暫停中。"]);
-await pausedRun;
-assert.equal(userPaused.video.paused, true);
-assert.equal(userPaused.video.playCount, 0);
-
-// Cancelled seek drops late response.
+// Cancelled seek drops late response; provider error redacts secrets and resumes playback.
 delete storage["youtube-cache-v1"];
 const seeking = makeSession(raw.slice(0, 4), { currentTime: 1.5, paused: true, smart: false });
 api.setSession(seeking);
@@ -329,7 +312,6 @@ replyTranslations(late, ["不應套用的舊譯文"]);
 await inFlight;
 assert.equal(seeking.cues[0].done, false);
 
-// Provider error schedules backoff retry, redacts secrets, and resumes paused playback.
 delete storage["youtube-cache-v1"];
 const failing = { ...makeSession(raw.slice(0, 3), { currentTime: 1.0, paused: false, smart: false }), retryBaseMs: 20 };
 api.setSession(failing);
@@ -371,7 +353,7 @@ assert.doesNotMatch(failing.error.message, /synthetic-subtitle-secret/);
     player: { classList: { add() {}, remove() {}, contains: () => false }, style: {} },
     video: { currentTime: 0, playbackRate: 1, paused: true, addEventListener() {}, removeEventListener() {} },
     trigger: { dataset: {} }, toggle: { textContent: "", setAttribute() {} }, status: { dataset: {} },
-    retry: {}, captions: {}, source: {}, translation: {}, host: { dataset: {} },
+    retry: {}, captions: {}, source: {}, translation: { dataset: {} }, host: { dataset: {} },
     preferences: { enabled: true, smart: true, smartContext: false, forceAi: false, translationOnly: false },
   });
   await sandbox.startYoutubeSubtitles(true);

@@ -239,10 +239,23 @@
     const ad = session.player.classList.contains("ad-showing") || session.player.classList.contains("ad-interrupting");
     const nowMs = session.video.currentTime * 1000;
     const cue = ad ? null : subtitleAtTime(session.cues, nowMs);
+    const hasTranslation = Boolean(cue?.translation);
+    const translationOnly = Boolean(session.preferences.translationOnly);
+    const isDuplicate =
+      !session.nativeBilingual &&
+      !translationOnly &&
+      hasTranslation &&
+      cue.translation.trim() === cue.text.trim();
+    const isPending = Boolean(
+      cue && !hasTranslation && !cue.done && !session.nativeBilingual && !translationOnly,
+    );
     if (subtitleView.source.textContent !== (cue?.text || "")) subtitleView.source.textContent = cue?.text || "";
     if (subtitleView.translation.textContent !== (cue?.translation || "")) subtitleView.translation.textContent = cue?.translation || "";
-    subtitleView.source.hidden = session.preferences.translationOnly && !!cue?.translation;
-    subtitleView.captions.hidden = !cue;
+    if (isPending) subtitleView.translation.dataset.pending = "true";
+    else delete subtitleView.translation.dataset.pending;
+    subtitleView.translation.hidden = isDuplicate;
+    subtitleView.source.hidden = translationOnly;
+    subtitleView.captions.hidden = !cue || (translationOnly && !hasTranslation);
     subtitleView.host.dataset.paused = String(Boolean(session.video.paused));
     if (!ad && session.video.paused === false && !session.video.ended) {
       const nextMs = nextSubtitleBoundaryMs(session.cues, nowMs);

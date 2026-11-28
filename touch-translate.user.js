@@ -889,6 +889,7 @@
     geminiParts,
     imageMimeType,
     parseResponse,
+    plainText = false,
     schema,
     schemaName,
     systemPrompt,
@@ -909,7 +910,8 @@
     const buildPayload = (useSchema, useThinking = true) => {
       if (nativeGemini) {
         const generationConfig = generationConfigFor(settings);
-        if (useSchema) generationConfig.responseJsonSchema = schema;
+        if (plainText) delete generationConfig.responseMimeType;
+        else if (useSchema) generationConfig.responseJsonSchema = schema;
         if (!useThinking) delete generationConfig.thinkingConfig;
         return {
           systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -984,7 +986,7 @@
       };
       const send = (disableSchema = false, disableThinking = false) => {
         if (settled) return;
-        const useSchema = !disableSchema && !structuredOutputFallbackModels.has(modelKey);
+        const useSchema = !plainText && !disableSchema && !structuredOutputFallbackModels.has(modelKey);
         const useThinking = !disableThinking && !thinkingFallbackModels.has(thinkingKey);
         const fallback = () => {
           schemaFallbackTried = true;

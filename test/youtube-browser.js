@@ -66,10 +66,11 @@ export async function runYoutubeBrowserChecks(source) {
     const sys = body.messages[0].content;
     if (sys.includes("segmentation expert")) {
       const marker = body.messages[1].content.indexOf(":\n");
-      const jsonStr = marker >= 0 ? body.messages[1].content.slice(marker + 2) : body.messages[1].content;
+      const jsonStr = marker >= 0 ? body.messages[1].content.slice(marker + 2).trim() : body.messages[1].content.trim();
       const frags = JSON.parse(jsonStr);
+      const vtt = `WEBVTT\n\n${frags.map((c) => `${c.s} --> ${c.e}\n${c.t}`).join("\n\n")}`;
       request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
-        content: JSON.stringify({ cues: frags }),
+        content: vtt,
       } }] }) });
       return;
     }
