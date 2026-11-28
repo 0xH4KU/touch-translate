@@ -183,17 +183,17 @@
         align-items: center !important;
         gap: 6px !important;
         padding: 5px 6px 5px 11px !important;
-        border: 1px solid rgba(255, 255, 255, 0.12) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
         border-radius: 999px !important;
         box-sizing: border-box !important;
-        background: rgba(16, 16, 20, 0.92) !important;
+        background: rgba(18, 18, 22, 0.72) !important;
         color: #f3f3f5 !important;
         font: 500 12px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "PingFang SC", sans-serif !important;
         font-variant-numeric: tabular-nums !important;
         letter-spacing: 0 !important;
-        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45) !important;
-        -webkit-backdrop-filter: blur(14px) saturate(160%) !important;
-        backdrop-filter: blur(14px) saturate(160%) !important;
+        box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+        -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
+        backdrop-filter: blur(20px) saturate(180%) !important;
         pointer-events: auto !important;
       }
       .${SCRIPT_PREFIX}__pill-status {

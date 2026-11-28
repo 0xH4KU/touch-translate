@@ -43,14 +43,14 @@
         height: 34px !important;
         margin: 0 !important;
         padding: 0 !important;
-        border: 1px solid rgba(255, 255, 255, 0.18) !important;
+        border: 1px solid rgba(255, 255, 255, 0.2) !important;
         border-radius: 50% !important;
         box-sizing: border-box !important;
-        background: rgba(16, 16, 20, 0.88) !important;
+        background: rgba(18, 18, 22, 0.68) !important;
         color: #f3f3f5 !important;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45) !important;
-        -webkit-backdrop-filter: blur(10px) saturate(160%) !important;
-        backdrop-filter: blur(10px) saturate(160%) !important;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+        -webkit-backdrop-filter: blur(16px) saturate(180%) !important;
+        backdrop-filter: blur(16px) saturate(180%) !important;
         cursor: pointer !important;
         pointer-events: auto !important;
         touch-action: manipulation !important;
@@ -95,7 +95,7 @@
         display: none !important;
       }
       .${IMAGE_BUTTON_CLASS}[data-state="done"] {
-        background: rgba(16, 16, 20, 0.92) !important;
+        background: rgba(18, 18, 22, 0.72) !important;
         border-color: #ff2a55 !important;
         box-shadow: 0 0 0 1px rgba(255, 42, 85, 0.35), 0 4px 14px rgba(0, 0, 0, 0.5) !important;
       }
@@ -143,7 +143,9 @@
         margin: 0 !important;
         padding: 0 !important;
         border: 0 !important;
-        background: rgba(10, 10, 14, 0.97) !important;
+        background: rgba(10, 10, 14, 0.78) !important;
+        -webkit-backdrop-filter: blur(24px) saturate(160%) !important;
+        backdrop-filter: blur(24px) saturate(160%) !important;
         color: #f3f3f5 !important;
         font: 14px/1.48 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "PingFang SC", sans-serif !important;
         overflow: hidden !important;
@@ -168,10 +170,10 @@
         justify-content: space-between !important;
         gap: 8px !important;
         padding: max(10px, env(safe-area-inset-top, 10px)) 14px 10px !important;
-        background: rgba(16, 16, 20, 0.92) !important;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-        -webkit-backdrop-filter: blur(12px) !important;
-        backdrop-filter: blur(12px) !important;
+        background: rgba(18, 18, 22, 0.68) !important;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.12) !important;
+        -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
+        backdrop-filter: blur(20px) saturate(180%) !important;
       }
       .${SCRIPT_PREFIX}__viewer-status {
         display: inline-flex !important;
@@ -308,12 +310,12 @@
         max-height: 44dvh !important;
         box-sizing: border-box !important;
         padding: 8px 14px max(14px, env(safe-area-inset-bottom, 14px)) !important;
-        background: rgba(16, 16, 20, 0.95) !important;
-        border-top: 1px solid rgba(255, 255, 255, 0.1) !important;
+        background: rgba(18, 18, 22, 0.72) !important;
+        border-top: 1px solid rgba(255, 255, 255, 0.16) !important;
         border-radius: 18px 18px 0 0 !important;
-        box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.55) !important;
-        -webkit-backdrop-filter: blur(16px) saturate(160%) !important;
-        backdrop-filter: blur(16px) saturate(160%) !important;
+        box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+        -webkit-backdrop-filter: blur(24px) saturate(180%) !important;
+        backdrop-filter: blur(24px) saturate(180%) !important;
         user-select: text !important;
         -webkit-user-select: text !important;
       }
@@ -322,9 +324,9 @@
           width: min(720px, calc(100vw - 32px)) !important;
           margin: 0 auto 14px !important;
           padding: 10px 16px 14px !important;
-          border: 1px solid rgba(255, 255, 255, 0.12) !important;
+          border: 1px solid rgba(255, 255, 255, 0.16) !important;
           border-radius: 16px !important;
-          box-shadow: 0 16px 48px rgba(0, 0, 0, 0.65) !important;
+          box-shadow: 0 20px 56px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
         }
       }
       .${SCRIPT_PREFIX}__sheet-handle {
@@ -447,6 +449,17 @@
         .${IMAGE_BUTTON_CLASS} { transition: none !important; }
         .${IMAGE_BUTTON_CLASS}[data-state="loading"]::before,
         .${IMAGE_BUTTON_CLASS}[data-state="loading"]::after { animation: none !important; }
+      }
+      @media (prefers-reduced-transparency: reduce) {
+        .${IMAGE_BUTTON_CLASS},
+        .${IMAGE_BUTTON_CLASS}[data-state="done"],
+        .${IMAGE_VIEWER_CLASS},
+        .${IMAGE_VIEWER_BAR_CLASS},
+        .${IMAGE_VIEWER_SHEET_CLASS} {
+          background: rgb(18, 18, 22) !important;
+          -webkit-backdrop-filter: none !important;
+          backdrop-filter: none !important;
+        }
       }
     `;
     root.append(style);

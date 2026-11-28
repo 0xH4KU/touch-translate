@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Touch Translate
 // @namespace    https://github.com/0xh4ku/touch-translate
-// @version      0.8.0
+// @version      0.8.1
 // @description  Swipe right to translate a text block; tap with four fingers to translate the page.
 // @author       HAKU
 // @match        *://*/*
@@ -1658,10 +1658,10 @@
         max-height: min(86dvh, 680px) !important;
         margin: auto !important;
         padding: 0 !important;
-        border: 1px solid rgba(255, 255, 255, 0.12) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
         border-radius: 16px !important;
         box-sizing: border-box !important;
-        background: rgba(16, 16, 20, 0.96) !important;
+        background: rgba(18, 18, 22, 0.76) !important;
         color: #f3f3f5 !important;
         font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "PingFang SC", sans-serif !important;
         letter-spacing: 0 !important;
@@ -1669,7 +1669,9 @@
         overflow: hidden !important;
         display: flex !important;
         flex-direction: column !important;
-        box-shadow: 0 16px 48px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(0, 0, 0, 0.4) !important;
+        box-shadow: 0 20px 56px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(0, 0, 0, 0.4) !important;
+        -webkit-backdrop-filter: blur(24px) saturate(180%) !important;
+        backdrop-filter: blur(24px) saturate(180%) !important;
         -webkit-font-smoothing: antialiased !important;
         animation: ${SCRIPT_PREFIX}-dialog-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
       }
@@ -2068,9 +2070,9 @@
         transform: translateX(-50%) !important;
         max-width: min(86vw, 420px) !important;
         padding: 7px 13px !important;
-        border: 1px solid rgba(255, 255, 255, 0.12) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
         border-radius: 10px !important;
-        background: rgba(16, 16, 20, 0.92) !important;
+        background: rgba(18, 18, 22, 0.72) !important;
         color: #f3f3f5 !important;
         font: 500 12.5px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "PingFang SC", sans-serif !important;
         font-variant-numeric: tabular-nums !important;
@@ -2081,9 +2083,9 @@
         text-align: start !important;
         overflow-wrap: anywhere !important;
         white-space: pre-wrap !important;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45) !important;
-        -webkit-backdrop-filter: blur(12px) saturate(160%) !important;
-        backdrop-filter: blur(12px) saturate(160%) !important;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.09) !important;
+        -webkit-backdrop-filter: blur(18px) saturate(180%) !important;
+        backdrop-filter: blur(18px) saturate(180%) !important;
         animation: ${SCRIPT_PREFIX}-toast-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
       }
       .${SCRIPT_PREFIX}__toast-dot {
@@ -6320,17 +6322,17 @@
         align-items: center !important;
         gap: 6px !important;
         padding: 5px 6px 5px 11px !important;
-        border: 1px solid rgba(255, 255, 255, 0.12) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
         border-radius: 999px !important;
         box-sizing: border-box !important;
-        background: rgba(16, 16, 20, 0.92) !important;
+        background: rgba(18, 18, 22, 0.72) !important;
         color: #f3f3f5 !important;
         font: 500 12px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "PingFang SC", sans-serif !important;
         font-variant-numeric: tabular-nums !important;
         letter-spacing: 0 !important;
-        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45) !important;
-        -webkit-backdrop-filter: blur(14px) saturate(160%) !important;
-        backdrop-filter: blur(14px) saturate(160%) !important;
+        box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+        -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
+        backdrop-filter: blur(20px) saturate(180%) !important;
         pointer-events: auto !important;
       }
       .${SCRIPT_PREFIX}__pill-status {
