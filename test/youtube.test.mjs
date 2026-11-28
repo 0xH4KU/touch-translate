@@ -108,7 +108,7 @@ assert.deepEqual(plain(prosodic), [
   { start: 2350, end: 3900, text: "and saw a dog" },
 ]);
 
-// Reading-tail smoothing is bounded and idempotent across re-runs.
+// Reading-tail smoothing, sustained vowel preservation (rawEnd), and 2-slot crosstalk hold are bounded and idempotent.
 const smoothedOnce = api.finalizeSubtitleCues([
   { start: 1000, end: 2000, text: "First." },
   { start: 2300, end: 3000, text: "Second." },
@@ -116,8 +116,72 @@ const smoothedOnce = api.finalizeSubtitleCues([
 ]);
 const smoothedTwice = api.finalizeSubtitleCues(smoothedOnce);
 assert.equal(smoothedOnce[0].end, 2300);
-assert.equal(smoothedOnce[1].end, 3350);
-assert.equal(smoothedTwice[1].end, 3350);
+assert.equal(smoothedOnce[1].end, 3850);
+assert.equal(smoothedTwice[1].end, 3850);
+
+// Sustained vowel (長音): tight speech end still detects inter-event silence, while finalized cue holds across dDurationMs.
+const sustainedFrags = api.parseYoutubeCaptions(json3([
+  {
+    tStartMs: 10000,
+    dDurationMs: 4000,
+    segs: [
+      { utf8: "Wait", tOffsetMs: 0 },
+      { utf8: " a", tOffsetMs: 250 },
+      { utf8: " second", tOffsetMs: 450 },
+      { utf8: " what", tOffsetMs: 800 },
+    ],
+  },
+  { tStartMs: 11000, dDurationMs: 3000, aAppend: 1, segs: [{ utf8: "\n" }] },
+  { tStartMs: 16500, dDurationMs: 1500, segs: [{ utf8: "Next", tOffsetMs: 0 }] },
+]));
+assert.ok(sustainedFrags[4].start - sustainedFrags[3].end > 1000);
+const sustainedAligned = api.reconcileSegmentedCues(
+  JSON.stringify({ cues: ["Wait a second, what?!", "Next."] }),
+  sustainedFrags,
+  "en",
+);
+const sustainedFinal = api.finalizeSubtitleCues(sustainedAligned);
+assert.equal(sustainedFinal.length, 2);
+assert.ok(sustainedFinal[0].end >= 13800 && sustainedFinal[0].end <= 14000);
+assert.equal(sustainedFinal[1].start, 16500);
+
+// Crosstalk / rapid interruption (搶話): Speaker A stays visible in upper slot until minimum reading time, capped at 2 cues.
+const crosstalkFinal = api.finalizeSubtitleCues([
+  { start: 10000, end: 10450, text: "Wait, what do you mean?", translation: "等等，你什麼意思？" },
+  { start: 10450, end: 11100, text: "No, listen to me!", translation: "不，先聽我說！" },
+  { start: 11400, end: 13200, text: "Hold on both of you.", translation: "你們兩個先等等。" },
+]);
+assert.equal(crosstalkFinal[0].end, 10450);
+assert.equal(crosstalkFinal[0].displayEnd, 11400); // Capped cleanly at cue[2].start so never >2 cues
+assert.deepEqual(
+  {
+    prev: api.activeSubtitlesAtTime(crosstalkFinal, 10200).prev,
+    cue: api.activeSubtitlesAtTime(crosstalkFinal, 10200).cue?.text,
+  },
+  { prev: null, cue: "Wait, what do you mean?" },
+);
+assert.deepEqual(
+  {
+    prev: api.activeSubtitlesAtTime(crosstalkFinal, 10600).prev?.text,
+    cue: api.activeSubtitlesAtTime(crosstalkFinal, 10600).cue?.text,
+  },
+  { prev: "Wait, what do you mean?", cue: "No, listen to me!" },
+);
+assert.equal(api.nextSubtitleBoundaryMs(crosstalkFinal, 10600), 11400);
+assert.deepEqual(
+  {
+    prev: api.activeSubtitlesAtTime(crosstalkFinal, 11500).prev?.text,
+    cue: api.activeSubtitlesAtTime(crosstalkFinal, 11500).cue?.text,
+  },
+  { prev: "No, listen to me!", cue: "Hold on both of you." },
+);
+assert.deepEqual(
+  {
+    prev: api.activeSubtitlesAtTime(crosstalkFinal, 12800).prev,
+    cue: api.activeSubtitlesAtTime(crosstalkFinal, 12800).cue?.text,
+  },
+  { prev: null, cue: "Hold on both of you." },
+);
 
 // 4. Forced alignment: locks exact timestamps despite punctuation, edits, repeated words, and coarse chunks; preserves natural short clauses.
 const reconciled = api.reconcileSegmentedCues(
@@ -197,6 +261,27 @@ assert.equal(pauseSpanReconciled[0].text, "When we arrived, we sat down.");
 assert.ok(pauseSpanReconciled[0].end <= 4800);
 assert.equal(pauseSpanReconciled[1].text, "Again.");
 assert.ok(pauseSpanReconciled[1].start >= 7000);
+
+// Audible breath pause (氣口 >=550ms via tightEnd) forces chunk split without sticking together, while mid-phrase hesitation after "the" stays intact.
+const breathAsr = api.parseYoutubeCaptions(json3([
+  { tStartMs: 0, dDurationMs: 4000, segs: [{ utf8: "I", tOffsetMs: 0 }, { utf8: " really", tOffsetMs: 250 }, { utf8: " liked", tOffsetMs: 500 }, { utf8: " it", tOffsetMs: 800 }] },
+  { tStartMs: 1850, dDurationMs: 3000, segs: [{ utf8: "especially", tOffsetMs: 0 }, { utf8: " the", tOffsetMs: 350 }] },
+  { tStartMs: 3150, dDurationMs: 2000, segs: [{ utf8: "ending", tOffsetMs: 0 }] },
+]));
+const breathOptimized = api.optimizeSubtitles(breathAsr, "en");
+assert.deepEqual(plain(breathOptimized.map((c) => c.text)), [
+  "I really liked it",
+  "especially the ending",
+]);
+const breathReconciled = api.reconcileSegmentedCues(
+  JSON.stringify({ cues: ["I really liked it, especially the ending."] }),
+  breathAsr,
+  "en",
+);
+assert.equal(breathReconciled.length, 2);
+assert.equal(breathReconciled[0].text, "I really liked it,");
+assert.equal(breathReconciled[1].text, "especially the ending.");
+assert.equal(breathReconciled[1].start, 1850);
 
 // Hallucinated / wildly diverged / translated text is rejected cleanly.
 assert.throws(

@@ -120,9 +120,18 @@
         ? windows.flatMap((win) => optimizeSubtitles(win.fragments, language))
         : optimizeSubtitles(fragments, language);
       const finalized = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(raw) : raw;
-      return finalized.map((c) => ({ ...c, done: false, failed: false }));
+      return finalized.map((c) => attachCueMeta({ ...c, done: false, failed: false }, c.rawEnd, c.speakerChange));
     }
-    return fragments.map((f) => ({ ...f, done: false, failed: false }));
+    const human = fragments.map((f, idx) => {
+      const readMs = typeof minCueReadMs === "function" ? minCueReadMs(f.text) : 1450;
+      const afterNextStart = idx + 2 < fragments.length ? fragments[idx + 2].start : Infinity;
+      const displayEnd =
+        f.end - f.start < readMs
+          ? Math.max(f.end, Math.min(f.start + readMs, afterNextStart))
+          : f.end;
+      return { ...f, displayEnd, done: false, failed: false };
+    });
+    return human;
   }
 
   function spliceWindowCues(session, windowStart, windowEnd, nextCues) {
@@ -138,9 +147,10 @@
     }
     const merged = nextCues.map((cue) => {
       const saved = translatedById.get(`${cue.start}\u0000${speechEndOf(cue)}\u0000${cue.text}`);
-      return saved
+      const entry = saved
         ? { ...cue, translation: saved, done: true, failed: false }
         : { ...cue, done: false, failed: false };
+      return typeof attachCueMeta === "function" ? attachCueMeta(entry, cue.rawEnd, cue.speakerChange) : entry;
     });
     const combined = [...outside, ...merged].sort((a, b) => a.start - b.start);
     session.cues = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(combined) : combined;
@@ -177,7 +187,7 @@
       (cue) =>
         !cue.done &&
         !cue.failed &&
-        cue.end > nowMs - 2000 &&
+        (cue.displayEnd ?? cue.end) > nowMs - 2000 &&
         cue.start <= nowMs + lookahead &&
         !isCueBlockedBySegmentation(session, cue),
     );
@@ -310,7 +320,9 @@
           const cachedSeg = SEGMENTATION_MEM_CACHE.get(segKey);
           let segmented = null;
           if (Array.isArray(cachedSeg) && cachedSeg.length) {
-            segmented = cachedSeg.map((c) => ({ ...c }));
+            segmented = cachedSeg.map((c) =>
+              typeof attachCueMeta === "function" ? attachCueMeta({ ...c }, c.rawEnd, c.speakerChange) : { ...c },
+            );
           } else {
             if (curTimeMs >= activeWin.start - 5000) setSubtitleStatus("Segmenting captions…");
             session.request = requestAiSegmentation(activeWin.fragments, session.sourceLanguage, session.settings);
@@ -319,7 +331,11 @@
               if (!current()) return;
               setMemSegmentedWindow(
                 segKey,
-                segmented.map(({ start, end, text }) => ({ start, end, text })),
+                segmented.map((c) =>
+                  typeof attachCueMeta === "function"
+                    ? attachCueMeta({ start: c.start, end: c.end, text: c.text }, c.rawEnd, c.speakerChange)
+                    : { start: c.start, end: c.end, text: c.text },
+                ),
               );
             } catch (error) {
               if (!current()) return;
@@ -456,6 +472,8 @@
       subtitleView.toggle.textContent = "Translate CC";
       subtitleView.toggle.setAttribute("aria-pressed", "false");
       subtitleView.captions.hidden = true;
+      if (subtitleView.prevSource) subtitleView.prevSource.textContent = "";
+      if (subtitleView.prevTranslation) subtitleView.prevTranslation.textContent = "";
       subtitleView.source.textContent = subtitleView.translation.textContent = "";
       setSubtitleStatus(message);
     }

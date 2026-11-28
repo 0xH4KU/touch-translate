@@ -11,7 +11,7 @@
       youtubeRouteInfo, youtubeVideoId, selectYoutubeTrack, selectTargetYoutubeTrack,
       sameLanguage, youtubeCaptionUrl, youtubeTrackKey,
       captionBridgeRequest, youtubeCaptionBridge, installCaptionBridge,
-      subtitleAtTime, nextSubtitleBoundaryMs, nextSegmentationWindow, nextTranslationBatch,
+      subtitleAtTime, activeSubtitlesAtTime, nextSubtitleBoundaryMs, nextSegmentationWindow, nextTranslationBatch,
       subtitleRetryDelay, cancelSubtitleRequest, pumpSubtitleQueue, loadYoutubeCaptions,
       loadSubtitlePreferences, startYoutubeSubtitles, stopYoutubeSubtitles,
       retryYoutubeSubtitles, resegmentYoutubeSubtitles, refreshYoutubeSmartContext,

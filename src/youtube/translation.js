@@ -20,7 +20,7 @@
     "a", "an", "the", "to", "of", "in", "on", "for", "with", "at", "by", "from",
     "my", "your", "his", "her", "its", "our", "their", "this", "that", "these", "those",
     "is", "are", "was", "were", "be", "been", "have", "has", "had", "do", "does", "did",
-    "will", "would", "could", "should", "can", "may", "might", "i", "we", "you", "they", "he", "she", "it",
+    "will", "would", "could", "should", "can", "may", "might", "i", "we", "they", "he", "she",
   ]);
   const NOISE_ONLY_RE =
     /^\[(?:music|applause|laughter|cheering|sighs?|groans?|silence|inaudible|音樂|音楽|拍手|笑声|笑聲)\]$|^[♪♫\s]+$/i;
@@ -43,6 +43,24 @@
     const parts = String(text || "").trim().split(/\s+/);
     const word = (first ? parts[0] : parts.at(-1)) || "";
     return word.toLowerCase().replace(/^["'‘“(]+|[,.;:!?'"”)]+$/g, "");
+  }
+
+  function attachCueMeta(cue, rawEnd, speakerChange = false, tightEnd) {
+    if (Number.isFinite(rawEnd)) {
+      Object.defineProperty(cue, "rawEnd", { value: rawEnd, configurable: true, writable: true });
+    }
+    if (speakerChange) {
+      Object.defineProperty(cue, "speakerChange", { value: true, configurable: true, writable: true });
+    }
+    if (Number.isFinite(tightEnd)) {
+      Object.defineProperty(cue, "tightEnd", { value: tightEnd, configurable: true, writable: true });
+    }
+    return cue;
+  }
+
+  function fragmentBreathGap(prev, next) {
+    const prevEnd = Number.isFinite(prev?.tightEnd) ? prev.tightEnd : prev.end;
+    return next.start - prevEnd;
   }
 
   function normalizeCaptionText(value, automatic = true) {
@@ -216,7 +234,9 @@
       if (event?.aAppend === 1 && !hasSpokenSegs) {
         if (fragments.length && Number.isFinite(event.tStartMs)) {
           const last = fragments.at(-1);
-          if (event.tStartMs > last.start && event.tStartMs < last.end) last.end = event.tStartMs;
+          if (event.tStartMs >= last.start + 600 && event.tStartMs < last.end) {
+            last.end = event.tStartMs;
+          }
         }
         continue;
       }
@@ -230,6 +250,7 @@
             : 0
           : event.dDurationMs;
       if (!Number.isFinite(durationMs) || durationMs <= 0) continue;
+      const eventRawEnd = event.tStartMs + durationMs;
 
       const pieces = [];
       for (const seg of event.segs) {
@@ -241,21 +262,30 @@
         else pieces.push({ offset, text: seg.utf8 });
       }
       pieces.forEach((piece, index) => {
+        const speakerChange = /^(?:>>|-\s)/.test(piece.text.trim());
         const content = normalizeCaptionText(piece.text, useAsrOffsets);
         if (!content || NOISE_ONLY_RE.test(content)) return;
         const start = event.tStartMs + piece.offset;
+        const isLastPiece = index === pieces.length - 1;
         let end;
-        if (useAsrOffsets && index === pieces.length - 1) {
-          // ASR dDurationMs reflects display lifetime and would otherwise swallow inter-event pauses.
+        let tightEnd;
+        if (useAsrOffsets && isLastPiece) {
+          // Tight speech-end estimate preserves inter-event breath pauses; rawEnd keeps sustained vowels.
           const remaining = durationMs - piece.offset;
           const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
             content,
           );
           let cap;
+          let tightCap;
           if (pieces.length > 1) {
+            const avgPiece = piece.offset / index;
             cap = Math.min(
               1000,
-              Math.max(400, Math.round((piece.offset / index) * 2), content.length * (cjk ? 180 : 80)),
+              Math.max(400, Math.round(avgPiece * 2), content.length * (cjk ? 180 : 80)),
+            );
+            tightCap = Math.min(
+              650,
+              Math.max(280, Math.round(avgPiece * 1.15), content.length * (cjk ? 140 : 60)),
             );
           } else {
             const units = cjk
@@ -264,24 +294,38 @@
             cap = cjk
               ? Math.min(2800, Math.max(1500, units * 220))
               : Math.min(2800, Math.max(1500, units * 600));
+            tightCap = cjk
+              ? Math.min(1800, Math.max(320, units * 180))
+              : Math.min(1800, Math.max(350, units * 380));
           }
           end = start + Math.min(remaining, cap);
+          tightEnd = start + Math.min(remaining, tightCap);
         } else {
           end = event.tStartMs + (pieces[index + 1]?.offset ?? durationMs);
+          tightEnd = end;
         }
+        const rawEnd = isLastPiece ? Math.max(end, eventRawEnd) : end;
         if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
         if (PUNCT_ONLY_RE.test(content) && fragments.length) {
           const prev = fragments.at(-1);
           prev.text += content;
           prev.end = Math.max(prev.end, end);
+          attachCueMeta(prev, Math.max(prev.rawEnd ?? prev.end, rawEnd), prev.speakerChange, Math.max(prev.tightEnd ?? prev.end, tightEnd));
           return;
         }
         const key = `${start}\u0000${content}`;
         if (seen.has(key)) {
-          seen.get(key).end = Math.max(seen.get(key).end, end);
+          const existing = seen.get(key);
+          existing.end = Math.max(existing.end, end);
+          attachCueMeta(
+            existing,
+            Math.max(existing.rawEnd ?? existing.end, rawEnd),
+            existing.speakerChange || speakerChange,
+            Math.max(existing.tightEnd ?? existing.end, tightEnd),
+          );
           return;
         }
-        const fragment = { start, end, text: content };
+        const fragment = attachCueMeta({ start, end, text: content }, rawEnd, speakerChange, tightEnd);
         seen.set(key, fragment);
         fragments.push(fragment);
         if (fragments.length > CAPTION_MAX_FRAGMENTS) {
@@ -300,17 +344,31 @@
           last.text = joinCaptionText([last, fragment]);
         }
         last.end = Math.max(last.end, fragment.end);
+        attachCueMeta(
+          last,
+          Math.max(last.rawEnd ?? last.end, fragment.rawEnd ?? fragment.end),
+          last.speakerChange || fragment.speakerChange,
+          Math.max(last.tightEnd ?? last.end, fragment.tightEnd ?? fragment.end),
+        );
       } else if (last && fragment.start < last.end && fragment.text.startsWith(`${last.text} `)) {
         const remainder = fragment.text.slice(last.text.length).trim();
         last.end = Math.min(last.end, fragment.start);
-        if (remainder) combined.push({ start: fragment.start, end: fragment.end, text: remainder });
+        attachCueMeta(last, Math.min(last.rawEnd ?? last.end, fragment.start), last.speakerChange, Math.min(last.tightEnd ?? last.end, fragment.start));
+        if (remainder) {
+          combined.push(attachCueMeta({ start: fragment.start, end: fragment.end, text: remainder }, fragment.rawEnd, fragment.speakerChange, fragment.tightEnd));
+        }
       } else {
-        combined.push({ ...fragment });
+        combined.push(attachCueMeta({ ...fragment }, fragment.rawEnd, fragment.speakerChange, fragment.tightEnd));
       }
     }
     combined.forEach((fragment, index) => {
       const next = combined[index + 1];
-      if (next && fragment.end > next.start) fragment.end = next.start;
+      if (next) {
+        if (fragment.end > next.start) fragment.end = next.start;
+        const clampedRaw = Math.min(fragment.rawEnd ?? fragment.end, next.start);
+        const clampedTight = Math.min(fragment.tightEnd ?? fragment.end, fragment.end);
+        attachCueMeta(fragment, clampedRaw, fragment.speakerChange, clampedTight);
+      }
     });
     const valid = combined.filter((fragment) => fragment.end > fragment.start);
     if (!valid.length) throw new Error("This video has no usable captions.");
@@ -330,9 +388,9 @@
     if (cues.length <= 1) return cues;
     const maxLen = isCJK ? MAX_CUE_CHARS_CJK : MAX_CUE_WORDS;
     const tinyLen = isCJK ? 3 : 2;
-    const list = cues.map((c) => ({ ...c }));
+    const list = cues.map((c) => attachCueMeta({ ...c }, c.rawEnd, c.speakerChange, c.tightEnd));
     const canJoin = (left, right) => {
-      if (right.start - left.end > 400) return false;
+      if (right.speakerChange || fragmentBreathGap(left, right) > 350) return false;
       if (SUBTITLE_END_RE.test(left.text) || SUBTITLE_SIGN_RE.test(right.text)) return false;
       return subtitleTextLength(left.text, isCJK) + subtitleTextLength(right.text, isCJK) <= maxLen;
     };
@@ -347,19 +405,21 @@
       const next = i + 1 < list.length ? list[i + 1] : null;
       const joinPrev = prev && canJoin(prev, cue);
       const joinNext = next && canJoin(cue, next);
-      if (joinPrev && (!joinNext || cue.start - prev.end <= next.start - cue.end)) {
-        list[i - 1] = {
-          start: prev.start,
-          end: cue.end,
-          text: joinCaptionText([prev, cue]),
-        };
+      if (joinPrev && (!joinNext || fragmentBreathGap(prev, cue) <= fragmentBreathGap(cue, next))) {
+        list[i - 1] = attachCueMeta(
+          { start: prev.start, end: cue.end, text: joinCaptionText([prev, cue]) },
+          cue.rawEnd ?? cue.end,
+          prev.speakerChange,
+          cue.tightEnd ?? cue.end,
+        );
         list.splice(i, 1);
       } else if (joinNext) {
-        list[i] = {
-          start: cue.start,
-          end: next.end,
-          text: joinCaptionText([cue, next]),
-        };
+        list[i] = attachCueMeta(
+          { start: cue.start, end: next.end, text: joinCaptionText([cue, next]) },
+          next.rawEnd ?? next.end,
+          cue.speakerChange,
+          next.tightEnd ?? next.end,
+        );
         list.splice(i + 1, 1);
       } else {
         i += 1;
@@ -374,6 +434,7 @@
     const isCJK = isCjkSubtitleLanguage(language, sample);
     const maxLength = isCJK ? MAX_CUE_CHARS_CJK : MAX_CUE_WORDS;
     const minSoft = isCJK ? 8 : 5;
+    const breathMs = typeof BREATH_SPLIT_MS === "number" ? BREATH_SPLIT_MS : 550;
     const result = [];
     let buffer = [];
     let bufferLen = 0;
@@ -381,11 +442,15 @@
     const flushSlice = (count = buffer.length) => {
       if (count <= 0 || !buffer.length) return;
       const chunk = buffer.slice(0, count);
-      result.push({
-        start: chunk[0].start,
-        end: chunk.at(-1).end,
-        text: joinCaptionText(chunk),
-      });
+      const lastItem = chunk.at(-1);
+      result.push(
+        attachCueMeta(
+          { start: chunk[0].start, end: lastItem.end, text: joinCaptionText(chunk) },
+          lastItem.rawEnd ?? lastItem.end,
+          chunk[0].speakerChange,
+          lastItem.tightEnd ?? lastItem.end,
+        ),
+      );
       buffer = buffer.slice(count);
       bufferLen = buffer.reduce((sum, item) => sum + subtitleTextLength(item.text, isCJK), 0);
     };
@@ -397,7 +462,7 @@
       for (let k = minK; k <= buffer.length; k++) {
         const left = buffer[k - 1];
         const right = k < buffer.length ? buffer[k] : nextFrag;
-        const gap = Math.max(0, right.start - left.end);
+        const gap = Math.max(0, fragmentBreathGap(left, right));
         let score = Math.min(900, gap) + k * 0.5;
         if (CLAUSE_END_RE.test(left.text)) score += 320;
         const rFirst = cleanEdgeWord(right.text, true);
@@ -420,41 +485,56 @@
       const fragLen = subtitleTextLength(text, isCJK);
       const prev = buffer.at(-1);
       if (prev) {
-        const gap = frag.start - prev.end;
-        const hardBreak =
-          SUBTITLE_END_RE.test(prev.text) ||
-          gap > PAUSE_TIMEOUT_MS ||
-          SUBTITLE_SIGN_RE.test(text);
+        const gap = fragmentBreathGap(prev, frag);
         const firstWord = cleanEdgeWord(text, true);
         const lastWord = cleanEdgeWord(prev.text, false);
+        const breathBreak =
+          gap >= breathMs &&
+          (isCJK || (bufferLen >= 2 && !DANGLING_END_WORDS.has(lastWord)));
+        const hardBreak =
+          frag.speakerChange ||
+          SUBTITLE_END_RE.test(prev.text) ||
+          gap > PAUSE_TIMEOUT_MS ||
+          breathBreak ||
+          SUBTITLE_SIGN_RE.test(text);
         const isStarter =
           (!isCJK && SUBTITLE_PAUSE_WORDS.has(firstWord)) ||
           (isCJK && CJK_CLAUSE_STARTERS_RE.test(text));
-        const softReady = bufferLen >= minSoft || prev.end - buffer[0].start >= 1800;
+        const softReady = bufferLen >= minSoft;
+        const notDangling = isCJK || !DANGLING_END_WORDS.has(lastWord);
         const softBreak =
           softReady &&
           (CLAUSE_END_RE.test(prev.text) ||
-            gap >= CLAUSE_PAUSE_MS ||
-            (bufferLen >= (isCJK ? 14 : 8) && gap >= 220) ||
-            (bufferLen >= (isCJK ? 10 : 6) && !DANGLING_END_WORDS.has(lastWord) && isStarter));
+            (notDangling && gap >= CLAUSE_PAUSE_MS) ||
+            (notDangling && bufferLen >= (isCJK ? 14 : 8) && gap >= 220) ||
+            (notDangling && bufferLen >= (isCJK ? 10 : 6) && isStarter));
         if (hardBreak || softBreak) {
           flushSlice();
         } else if (bufferLen + fragLen > maxLength) {
           flushSlice(bestSplitInBuffer(frag));
         }
       }
-      buffer.push({ start: frag.start, end: frag.end, text });
+      buffer.push(attachCueMeta({ start: frag.start, end: frag.end, text }, frag.rawEnd, frag.speakerChange, frag.tightEnd));
       bufferLen += fragLen;
     }
     flushSlice();
     return mergeTinyOrphans(result, isCJK);
   }
 
+  function minCueReadMs(text) {
+    const units = String(text || "").replace(/\s+/g, "").length;
+    return Math.min(
+      typeof CUE_MAX_READ_HOLD_MS === "number" ? CUE_MAX_READ_HOLD_MS : 2300,
+      Math.max(typeof CUE_MIN_READ_MS === "number" ? CUE_MIN_READ_MS : 1450, 950 + units * 45),
+    );
+  }
+
   function finalizeSubtitleCues(cues) {
     if (!Array.isArray(cues) || !cues.length) return [];
+    const maxSustain = typeof CUE_MAX_SUSTAIN_MS === "number" ? CUE_MAX_SUSTAIN_MS : 3200;
     const sorted = cues
       .filter((c) => c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start)
-      .map((c) => ({ ...c }))
+      .map((c) => attachCueMeta({ ...c }, c.rawEnd, c.speakerChange))
       .sort((a, b) => a.start - b.start);
     const finalized = [];
     for (let i = 0; i < sorted.length; i++) {
@@ -463,12 +543,26 @@
       const nextStart = i + 1 < sorted.length ? sorted[i + 1].start : Infinity;
       const speechEnd = Math.min(baseEnd, nextStart);
       if (speechEnd <= cue.start) continue;
-      const gap = nextStart - speechEnd;
+      const rawEnd = Number.isFinite(cue.rawEnd) ? Math.min(cue.rawEnd, nextStart) : speechEnd;
+      const sustainEnd = Math.min(rawEnd, speechEnd + maxSustain);
+      const readMs = minCueReadMs(cue.text);
+      const prevDisplayEnd = finalized.at(-1)?.displayEnd ?? 0;
+      const targetEnd = Math.max(
+        speechEnd + CUE_READING_HOLD_MS,
+        sustainEnd,
+        Math.min(speechEnd + 1800, cue.start + readMs),
+        prevDisplayEnd > cue.start ? prevDisplayEnd : 0,
+      );
       const end =
-        gap > 0 && gap <= CUE_BRIDGE_GAP_MS
+        nextStart - targetEnd > 0 && nextStart - targetEnd <= CUE_BRIDGE_GAP_MS
           ? nextStart
-          : Math.min(nextStart, speechEnd + CUE_READING_HOLD_MS);
-      finalized.push({ ...cue, speechEnd, end });
+          : Math.min(nextStart, targetEnd);
+      const afterNextStart = i + 2 < sorted.length ? sorted[i + 2].start : Infinity;
+      const displayEnd =
+        end - cue.start < readMs
+          ? Math.max(end, Math.min(cue.start + readMs, afterNextStart))
+          : end;
+      finalized.push(attachCueMeta({ ...cue, speechEnd, end, displayEnd }, cue.rawEnd, cue.speakerChange));
     }
     return finalized;
   }
@@ -496,7 +590,7 @@
         }
         if (spanMs >= minWinMs || count >= 55) {
           const next = rawFragments[j + 1];
-          const gap = next ? Math.max(0, next.start - frag.end) : 10000;
+          const gap = next ? Math.max(0, fragmentBreathGap(frag, next)) : 10000;
           const terminal = SUBTITLE_END_RE.test(frag.text);
           const clause = CLAUSE_END_RE.test(frag.text);
           const nextFirst = next ? cleanEdgeWord(next.text, true) : "";
@@ -534,6 +628,7 @@
   }
 
   function formatFragmentsForSegmentation(windowFragments) {
+    const breathMs = typeof BREATH_SPLIT_MS === "number" ? BREATH_SPLIT_MS : 550;
     let out = "";
     for (let i = 0; i < windowFragments.length; i++) {
       const frag = windowFragments[i];
@@ -544,10 +639,13 @@
         continue;
       }
       const prev = windowFragments[i - 1];
-      const gap = frag.start - prev.end;
-      if (gap > PAUSE_TIMEOUT_MS) {
+      const gap = fragmentBreathGap(prev, frag);
+      const lastWord = cleanEdgeWord(prev.text, false);
+      if (gap > PAUSE_TIMEOUT_MS || (gap >= breathMs && !DANGLING_END_WORDS.has(lastWord))) {
         out += `\n[silence]\n${text}`;
-      } else if (gap >= 450) {
+      } else if (frag.speakerChange) {
+        out += `\n[speaker]\n${text}`;
+      } else if (gap >= 300) {
         out += ` [pause] ${text}`;
       } else {
         out = joinCaptionText([{ text: out }, { text }]);
@@ -559,7 +657,7 @@
   function alignSegmentedCues(cueTexts, windowFragments, language = "", rawText = "") {
     if (!Array.isArray(windowFragments) || !windowFragments.length) return [];
     const cleanedTexts = (cueTexts || [])
-      .map((item) => normalizeText(String(item || "").replace(/\[(?:pause|silence)\]/gi, " ")))
+      .map((item) => normalizeText(String(item || "").replace(/\[(?:pause|silence|speaker)\]/gi, " ")))
       .filter(Boolean);
     if (!cleanedTexts.length) {
       throw responseFormatError("No valid cues in segmentation output.", rawText);
@@ -746,9 +844,24 @@
       ];
     };
 
-    const hasSilenceBetween = (f1, f2) => {
+    const breathMs = typeof BREATH_SPLIT_MS === "number" ? BREATH_SPLIT_MS : 550;
+    const shouldSplitAtBreath = (range, splitJ, f1, f2) => {
+      let maxGap = -Infinity;
       for (let f = f1; f < f2; f++) {
-        if (windowFragments[f + 1].start - windowFragments[f].end > PAUSE_TIMEOUT_MS) return true;
+        const g = fragmentBreathGap(windowFragments[f], windowFragments[f + 1]);
+        if (g > maxGap) maxGap = g;
+      }
+      if (maxGap > PAUSE_TIMEOUT_MS) return true;
+      const sep = range.text.slice(segStrEnd[splitJ], segStrPos[splitJ + 1]);
+      if (maxGap >= 280 && /[.!?。！？…]/u.test(sep)) return true;
+      if (maxGap >= breathMs) {
+        if (!isCJK) {
+          const leftSlice = range.text.slice(range.textStart, segStrEnd[splitJ]).trim();
+          const leftWords = leftSlice.split(/\s+/).filter(Boolean);
+          const leftLast = cleanEdgeWord(leftSlice, false);
+          if (leftWords.length < 2 || DANGLING_END_WORDS.has(leftLast)) return false;
+        }
+        return true;
       }
       return false;
     };
@@ -763,7 +876,7 @@
           const f1 = srcFragIdx[segToSrc[j]];
           const f2 = srcFragIdx[segToSrc[j + 1]];
           const wordBreak = isCJK || segStrEnd[j] < segStrPos[j + 1];
-          if (f2 > f1 && wordBreak && hasSilenceBetween(f1, f2)) {
+          if (f2 > f1 && wordBreak && shouldSplitAtBreath(current, j, f1, f2)) {
             const parts = splitRangeAt(current, j);
             if (parts.length === 2) {
               silenceSplit.push(parts[0]);
@@ -800,7 +913,7 @@
           if (/[.!?。！？…]/.test(sep)) score += 800;
           else if (/[,;，；、：:—–]/.test(sep)) score += 500;
           if (f2 > f1) {
-            score += 80 + Math.min(600, Math.max(0, windowFragments[f2].start - windowFragments[f1].end));
+            score += 80 + Math.min(600, Math.max(0, fragmentBreathGap(windowFragments[f1], windowFragments[f2])));
           }
           if (!isCJK && wordBoundary) {
             const leftWord = cleanEdgeWord(range.text.slice(range.textStart, segStrEnd[j]), false);
@@ -827,9 +940,17 @@
     for (const range of silenceSplit) {
       for (const piece of splitOversized(range)) {
         const text = piece.text.slice(piece.textStart, piece.textEnd).trim();
-        const start = srcSubStart[segToSrc[piece.jStart]];
-        const end = Math.max(start + 100, srcSubEnd[segToSrc[piece.jEnd]]);
-        if (text) aligned.push({ start, end, text });
+        const startSrc = segToSrc[piece.jStart];
+        const endSrc = segToSrc[piece.jEnd];
+        const start = srcSubStart[startSrc];
+        const end = Math.max(start + 100, srcSubEnd[endSrc]);
+        const endFragIdx = srcFragIdx[endSrc];
+        const endFrag = windowFragments[endFragIdx];
+        const atFragTail = endSrc + 1 >= N || srcFragIdx[endSrc + 1] > endFragIdx;
+        const rawEnd = atFragTail ? Math.max(end, endFrag.rawEnd ?? endFrag.end) : end;
+        const tightEnd = atFragTail ? Math.min(end, endFrag.tightEnd ?? endFrag.end) : end;
+        const speakerChange = Boolean(windowFragments[srcFragIdx[startSrc]]?.speakerChange);
+        if (text) aligned.push(attachCueMeta({ start, end, text }, rawEnd, speakerChange, tightEnd));
       }
     }
 
@@ -841,6 +962,9 @@
         } else {
           aligned[i + 1].start = aligned[i].end;
         }
+      }
+      if ((aligned[i].rawEnd ?? aligned[i].end) > aligned[i + 1].start) {
+        attachCueMeta(aligned[i], aligned[i + 1].start, aligned[i].speakerChange);
       }
     }
     const valid = aligned.filter((c) => c.end > c.start && c.text);
@@ -882,10 +1006,11 @@
     const systemPrompt = [
       "You are a subtitle segmentation expert. Segment the speech transcript into natural, readable sentence or clause cues in the ORIGINAL language.",
       "Rules (strict priority):",
-      `1. Length limit: Keep each cue concise — at most ${MAX_CUE_WORDS} words (or ${MAX_CUE_CHARS_CJK} characters for CJK). Split long sentences at natural clause boundaries (commas, conjunctions, [pause]).`,
-      "2. Silence boundaries: [pause] indicates a brief speech breath; [silence] indicates a >1s silence. NEVER merge words across [silence] into one cue, and NEVER include [pause] or [silence] tags in your output.",
-      "3. Faithfulness: Do NOT translate, summarize, paraphrase, or omit any spoken words. Keep all original words in exact order.",
-      "4. Punctuation & capitalization: Add natural punctuation (. ? ! ,) and capitalization in the source language.",
+      `1. Length & breath rhythm: Keep each cue concise — at most ${MAX_CUE_WORDS} words (or ${MAX_CUE_CHARS_CJK} characters for CJK). Split at [pause] whenever the preceding words already form a complete sentence or standalone clause; also split long sentences at natural clause boundaries (commas, conjunctions, [pause]).`,
+      "2. Hard silence & speaker boundaries: [pause] indicates a short breath; [silence] indicates a clear breath/silence gap; [speaker] indicates a speaker change. NEVER merge words across [silence] or [speaker] into one cue, and NEVER include [pause], [silence], or [speaker] tags in your output.",
+      "3. Avoid micro-flashes: Merge brief 1-2 word interjections or lead-ins (e.g. 'Yeah,', 'Oh,', 'Wait,') into the adjacent clause of the same speaker ONLY when there is no [pause], [silence], or [speaker] between them.",
+      "4. Faithfulness: Do NOT translate, summarize, paraphrase, or omit any spoken words. Keep all original words in exact order.",
+      "5. Punctuation & capitalization: Add natural punctuation (. ? ! ,) and capitalization in the source language.",
       'Return JSON: {"cues":["Sentence one.","Sentence two."]}.',
     ].join(" ");
     const transcript = formatFragmentsForSegmentation(windowFragments);
@@ -1058,7 +1183,7 @@
     return translationCacheKey(
       `${language || ""}\u0000${payload}`,
       settings,
-      "youtube-seg-v2",
+      "youtube-seg-v4",
     );
   }
 
@@ -1150,9 +1275,16 @@
       }
       if (bestIdx >= 0) buckets[bestIdx].push(target);
     }
-    return cues.map((cue, index) => ({
-      ...cue,
-      translation: joinCaptionText(buckets[index]),
-      done: true,
-    }));
+    const mergedCues = cues.map((cue, index) =>
+      attachCueMeta(
+        {
+          ...cue,
+          translation: joinCaptionText(buckets[index]),
+          done: true,
+        },
+        cue.rawEnd,
+        cue.speakerChange,
+      ),
+    );
+    return finalizeSubtitleCues(mergedCues);
   }

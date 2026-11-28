@@ -127,17 +127,36 @@
     return url.href;
   }
 
-  function subtitleAtTime(cues, time) {
-    if (!Array.isArray(cues) || !cues.length) return null;
+  function subtitleIndexAtTime(cues, time) {
+    if (!Array.isArray(cues) || !cues.length) return -1;
     let lo = 0, hi = cues.length - 1;
     while (lo <= hi) {
       const middle = (lo + hi) >> 1;
       const cue = cues[middle];
       if (time < cue.start) hi = middle - 1;
       else if (time >= cue.end) lo = middle + 1;
-      else return cue;
+      else return middle;
     }
-    return null;
+    return -1;
+  }
+
+  function subtitleAtTime(cues, time) {
+    const idx = subtitleIndexAtTime(cues, time);
+    return idx >= 0 ? cues[idx] : null;
+  }
+
+  function activeSubtitlesAtTime(cues, time) {
+    const idx = subtitleIndexAtTime(cues, time);
+    if (idx < 0) return { prev: null, cue: null };
+    const cue = cues[idx];
+    const candidate = idx > 0 ? cues[idx - 1] : null;
+    const prev =
+      candidate &&
+      (candidate.displayEnd ?? candidate.end) > time &&
+      candidate.text !== cue.text
+        ? candidate
+        : null;
+    return { prev, cue };
   }
 
   function nextSubtitleBoundaryMs(cues, time) {
@@ -148,7 +167,10 @@
       const cue = cues[middle];
       if (time < cue.start) hi = middle - 1;
       else if (time >= cue.end) lo = middle + 1;
-      else return cue.end;
+      else {
+        const prevEnd = middle > 0 ? (cues[middle - 1].displayEnd ?? cues[middle - 1].end) : 0;
+        return prevEnd > time ? Math.min(prevEnd, cue.end) : cue.end;
+      }
     }
     return cues[lo]?.start ?? null;
   }
@@ -238,7 +260,17 @@
     clearTimeout(session.renderTimer);
     const ad = session.player.classList.contains("ad-showing") || session.player.classList.contains("ad-interrupting");
     const nowMs = session.video.currentTime * 1000;
-    const cue = ad ? null : subtitleAtTime(session.cues, nowMs);
+    const { prev, cue } = ad ? { prev: null, cue: null } : activeSubtitlesAtTime(session.cues, nowMs);
+    if (subtitleView.prevSource && subtitleView.prevTranslation) {
+      const prevSrcText = prev?.text || "";
+      const prevTransText = prev?.translation || "";
+      if (subtitleView.prevSource.textContent !== prevSrcText) subtitleView.prevSource.textContent = prevSrcText;
+      if (subtitleView.prevTranslation.textContent !== prevTransText) subtitleView.prevTranslation.textContent = prevTransText;
+      const hidePrevSrc = session.preferences.translationOnly && !!prevTransText;
+      subtitleView.prevSource.hidden = hidePrevSrc;
+      subtitleView.prevSource.classList.toggle(`${SCRIPT_PREFIX}__prev-gap`, Boolean(prev && !prevTransText && !hidePrevSrc));
+      subtitleView.prevTranslation.classList.toggle(`${SCRIPT_PREFIX}__prev-gap`, Boolean(prev && prevTransText));
+    }
     if (subtitleView.source.textContent !== (cue?.text || "")) subtitleView.source.textContent = cue?.text || "";
     if (subtitleView.translation.textContent !== (cue?.translation || "")) subtitleView.translation.textContent = cue?.translation || "";
     subtitleView.source.hidden = session.preferences.translationOnly && !!cue?.translation;
@@ -338,10 +370,14 @@
     const captions = document.createElement("div");
     captions.className = `${SCRIPT_PREFIX}__captions`;
     captions.hidden = true;
+    const prevSource = document.createElement("div"), prevTranslation = document.createElement("div");
+    prevSource.dir = prevTranslation.dir = "auto";
+    prevSource.className = `${SCRIPT_PREFIX}__prev`;
+    prevTranslation.className = `${SCRIPT_PREFIX}__prev ${SCRIPT_PREFIX}__translation`;
     const source = document.createElement("div"), translation = document.createElement("div");
     source.dir = translation.dir = "auto";
     translation.className = `${SCRIPT_PREFIX}__translation`;
-    captions.append(source, translation);
+    captions.append(prevSource, prevTranslation, source, translation);
     host.append(toolbar, controls, captions);
     trigger.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -411,7 +447,7 @@
     player.append(host);
     const position = player.style.position;
     if (getComputedStyle(player).position === "static") player.style.position = "relative";
-    subtitleView = { host, toolbar, player, video, mode, trigger, toggle, controls, retry, status, captions, source, translation, preferences, position, cleanup() {
+    subtitleView = { host, toolbar, player, video, mode, trigger, toggle, controls, retry, status, captions, prevSource, prevTranslation, source, translation, preferences, position, cleanup() {
       clearTimeout(autohideTimer);
       clearTimeout(subtitleView.controlsTimer);
       clearTimeout(subtitleView.errorTimer);

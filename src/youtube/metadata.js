@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Touch YouTube Translate
 // @namespace    https://github.com/0xh4ku/touch-translate
-// @version      0.2.0
+// @version      0.2.1
 // @description  Private bilingual YouTube captions with decoupled AI segmentation, smart context, and your own API.
 // @author       HAKU
 // @match        https://www.youtube.com/*
