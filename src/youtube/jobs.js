@@ -87,14 +87,17 @@
                 if (error?.name === "AbortError") throw error;
               }
             }
-            const cues =
-              session.automatic && !session.preSegmented
-                ? optimizeSubtitles(fragments, track.languageCode).map((c) => ({ ...c, done: false, failed: false }))
-                : fragments.map((f) => ({ ...f, done: false, failed: false }));
             const windows =
               session.automatic && !session.preSegmented
                 ? buildSegmentationWindows(fragments)
                 : [];
+            const cues = buildBaselineCues(
+              fragments,
+              windows,
+              session.automatic,
+              session.preSegmented,
+              track.languageCode,
+            );
             return { cues, windows };
           }
         }
@@ -111,29 +114,51 @@
     throw new Error(`${lastFailure || "YouTube returned empty captions."} Start playback, turn on CC, then press Retry.`);
   }
 
+  function buildBaselineCues(fragments, windows, automatic, preSegmented, language) {
+    if (automatic && !preSegmented) {
+      const raw = Array.isArray(windows) && windows.length
+        ? windows.flatMap((win) => optimizeSubtitles(win.fragments, language))
+        : optimizeSubtitles(fragments, language);
+      const finalized = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(raw) : raw;
+      return finalized.map((c) => ({ ...c, done: false, failed: false }));
+    }
+    return fragments.map((f) => ({ ...f, done: false, failed: false }));
+  }
+
   function spliceWindowCues(session, windowStart, windowEnd, nextCues) {
     const existing = Array.isArray(session.cues) ? session.cues : [];
-    const outside = existing.filter((cue) => cue.end <= windowStart || cue.start >= windowEnd);
-    const overlapping = existing.filter((cue) => cue.end > windowStart && cue.start < windowEnd);
+    const speechEndOf = (cue) => (Number.isFinite(cue.speechEnd) ? cue.speechEnd : cue.end);
+    const outside = existing.filter((cue) => speechEndOf(cue) <= windowStart || cue.start >= windowEnd);
+    const overlapping = existing.filter((cue) => speechEndOf(cue) > windowStart && cue.start < windowEnd);
     const translatedById = new Map();
     for (const cue of overlapping) {
       if (cue.done && cue.translation) {
-        translatedById.set(`${cue.start}\u0000${cue.end}\u0000${cue.text}`, cue.translation);
+        translatedById.set(`${cue.start}\u0000${speechEndOf(cue)}\u0000${cue.text}`, cue.translation);
       }
     }
     const merged = nextCues.map((cue) => {
-      const saved = translatedById.get(`${cue.start}\u0000${cue.end}\u0000${cue.text}`);
+      const saved = translatedById.get(`${cue.start}\u0000${speechEndOf(cue)}\u0000${cue.text}`);
       return saved
         ? { ...cue, translation: saved, done: true, failed: false }
         : { ...cue, done: false, failed: false };
     });
-    session.cues = [...outside, ...merged].sort((a, b) => a.start - b.start);
+    const combined = [...outside, ...merged].sort((a, b) => a.start - b.start);
+    session.cues = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(combined) : combined;
   }
 
-  function nextSegmentationWindow(session, nowMs, rate) {
+  function isCueBlockedBySegmentation(session, cue) {
+    if (!session.preferences?.smart || !session.automatic || session.preSegmented) return false;
+    if (!Array.isArray(session.windows) || !session.windows.length) return false;
+    const cueEnd = Number.isFinite(cue.speechEnd) ? cue.speechEnd : cue.end;
+    return session.windows.some(
+      (win) => !win.done && !win.failed && win.end > cue.start && win.start < cueEnd,
+    );
+  }
+
+  function nextSegmentationWindow(session, nowMs, rate, maxLookaheadMs = SEGMENT_LOOKAHEAD_MS) {
     if (!session.preferences?.smart || !session.automatic || session.preSegmented) return null;
     if (!Array.isArray(session.windows) || !session.windows.length) return null;
-    const lookahead = SEGMENT_LOOKAHEAD_MS * rate;
+    const lookahead = maxLookaheadMs * rate;
     return (
       session.windows.find(
         (win) =>
@@ -153,7 +178,8 @@
         !cue.done &&
         !cue.failed &&
         cue.end > nowMs - 2000 &&
-        cue.start <= nowMs + lookahead,
+        cue.start <= nowMs + lookahead &&
+        !isCueBlockedBySegmentation(session, cue),
     );
     if (!pending.length) return [];
     const maxItems = session.translatedBatches ? TRANSLATE_BATCH_SIZE : FIRST_TRANSLATE_BATCH;
@@ -262,8 +288,18 @@
           renderSubtitles(session);
         }
 
-        activeWin = nextSegmentationWindow(session, curTimeMs, curRate);
-        activeBatch = activeWin ? [] : nextTranslationBatch(session, curTimeMs, curRate);
+        // 1. Segment an unsegmented window that immediately covers current playback
+        activeWin = nextSegmentationWindow(session, curTimeMs, curRate, 3000);
+        if (activeWin) {
+          activeBatch = [];
+        } else {
+          // 2. Translate already-segmented imminent cues before prefetching further windows
+          activeBatch = nextTranslationBatch(session, curTimeMs, curRate);
+          // 3. Prefetch segmentation for the next window within lookahead
+          if (!activeBatch.length) {
+            activeWin = nextSegmentationWindow(session, curTimeMs, curRate, SEGMENT_LOOKAHEAD_MS);
+          }
+        }
         if (!activeWin && !activeBatch.length) {
           if (subtitleView && !subtitleView.status.dataset.error?.includes("true")) setSubtitleStatus("");
           return;
@@ -565,14 +601,17 @@
     }
     cancelSubtitleRequest(session);
     session.error = null;
-    session.cues =
-      session.automatic && !session.preSegmented
-        ? optimizeSubtitles(session.rawFragments, session.sourceLanguage).map((c) => ({ ...c, done: false, failed: false }))
-        : session.rawFragments.map((f) => ({ ...f, done: false, failed: false }));
     session.windows =
       session.automatic && !session.preSegmented
         ? buildSegmentationWindows(session.rawFragments)
         : [];
+    session.cues = buildBaselineCues(
+      session.rawFragments,
+      session.windows,
+      session.automatic,
+      session.preSegmented,
+      session.sourceLanguage,
+    );
     renderSubtitles(session);
     setSubtitleStatus("Translating nearby captions…");
     void pumpSubtitleQueue(session);

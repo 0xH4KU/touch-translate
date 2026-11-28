@@ -65,8 +65,13 @@ export async function runYoutubeBrowserChecks(source) {
     const body = JSON.parse(request.options.data);
     const sys = body.messages[0].content;
     if (sys.includes("segmentation expert")) {
-      const frags = JSON.parse(body.messages[1].content.split("\n").slice(1).join("\n"));
-      const cues = frags.map((f) => ({ s: f.s, e: f.e, t: f.t }));
+      const marker = body.messages[1].content.indexOf(":\n");
+      const transcript = marker >= 0 ? body.messages[1].content.slice(marker + 2) : body.messages[1].content;
+      const cues = transcript
+        .split(/\s*\[silence\]\s*|\n+/)
+        .flatMap((block) => block.split(/(?<=[.!?])\s+/))
+        .map((line) => line.replace(/\[pause\]/gi, " ").replace(/\s+/g, " ").trim())
+        .filter(Boolean);
       request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
         content: JSON.stringify({ cues }),
       } }] }) });

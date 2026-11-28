@@ -71,44 +71,141 @@ assert.deepEqual(plain(optimized), [
   { start: 7000, end: 8500, text: "Again." },
 ]);
 
-const longStream = Array.from({ length: 80 }, (_, i) => ({
-  start: i * 1000 + (i >= 45 ? 1200 : 0),
-  end: i * 1000 + 800 + (i >= 45 ? 1200 : 0),
-  text: i === 44 ? "done." : `w${i}`,
+const longStream = Array.from({ length: 46 }, (_, i) => ({
+  start: i * 1000 + (i >= 22 ? 1200 : 0),
+  end: i * 1000 + 800 + (i >= 22 ? 1200 : 0),
+  text: i === 21 ? "done." : `w${i}`,
 }));
 const windows = api.buildSegmentationWindows(longStream);
 assert.equal(windows.length, 2);
 assert.equal(windows[0].fragments.at(-1).text, "done.");
 
-// 4. Reconcile AI segmentation: clamps, handles >1000ms pauses, balances long cues, rejects hallucinations.
+// Spoken aAppend:1, single-piece multi-word ASR silence cap, and standalone punctuation attachment.
+const appendAndCap = api.parseYoutubeCaptions(json3([
+  { tStartMs: 0, dDurationMs: 5000, segs: [{ utf8: "thank you", tOffsetMs: 0 }] },
+  { tStartMs: 1000, dDurationMs: 500, aAppend: 1, segs: [{ utf8: "\n" }] },
+  { tStartMs: 3000, dDurationMs: 1200, aAppend: 1, segs: [{ utf8: "next", tOffsetMs: 0 }, { utf8: ".", tOffsetMs: 500 }] },
+]));
+assert.deepEqual(plain(appendAndCap), [
+  { start: 0, end: 1000, text: "thank you" },
+  { start: 3000, end: 4200, text: "next." },
+]);
+
+// Prosodic baseline splits at breath pause & clause starters without leaving dangling articles.
+const prosodic = api.optimizeSubtitles([
+  { start: 0, end: 400, text: "We" },
+  { start: 400, end: 800, text: "went" },
+  { start: 800, end: 1200, text: "to" },
+  { start: 1200, end: 1500, text: "the" },
+  { start: 1500, end: 1900, text: "park" },
+  { start: 2350, end: 2700, text: "and" },
+  { start: 2700, end: 3100, text: "saw" },
+  { start: 3100, end: 3500, text: "a" },
+  { start: 3500, end: 3900, text: "dog" },
+], "en");
+assert.deepEqual(plain(prosodic), [
+  { start: 0, end: 1900, text: "We went to the park" },
+  { start: 2350, end: 3900, text: "and saw a dog" },
+]);
+
+// Reading-tail smoothing is bounded and idempotent across re-runs.
+const smoothedOnce = api.finalizeSubtitleCues([
+  { start: 1000, end: 2000, text: "First." },
+  { start: 2300, end: 3000, text: "Second." },
+  { start: 4500, end: 5200, text: "Third." },
+]);
+const smoothedTwice = api.finalizeSubtitleCues(smoothedOnce);
+assert.equal(smoothedOnce[0].end, 2300);
+assert.equal(smoothedOnce[1].end, 3350);
+assert.equal(smoothedTwice[1].end, 3350);
+
+// 4. Forced alignment: locks exact timestamps despite punctuation, edits, repeated words, and coarse chunks; preserves natural short clauses.
 const reconciled = api.reconcileSegmentedCues(
   JSON.stringify({
     cues: [
-      { s: 1000, e: 4800, t: "When we arrived, we sat down." },
-      { s: 7000, e: 8500, t: "Again." },
+      "When we arrived, we sat down.",
+      "Again.",
     ],
   }),
   raw,
   "en",
 );
 assert.equal(reconciled.length, 2);
+assert.equal(reconciled[0].start, 1000);
+assert.equal(reconciled[0].end, 4800);
 assert.equal(reconciled[0].text, "When we arrived, we sat down.");
 assert.equal(reconciled[1].start, 7000);
+assert.equal(reconciled[1].end, 8500);
 
-// Cue erroneously spanning >1000ms silence splits cleanly using underlying spoken pauses rather than failing.
+// Minor ASR edits ("gonna" -> "going to"), repeated words, and short comma clauses stay separate (never re-merged).
+const editedFrags = [
+  { start: 100, end: 350, text: "the" },
+  { start: 350, end: 600, text: "cat" },
+  { start: 600, end: 850, text: "was" },
+  { start: 850, end: 1100, text: "gonna" },
+  { start: 1100, end: 1400, text: "sleep" },
+  { start: 1400, end: 1650, text: "and" },
+  { start: 1650, end: 1900, text: "the" },
+  { start: 1900, end: 2200, text: "dog" },
+  { start: 2200, end: 2500, text: "ran" },
+  { start: 2500, end: 2800, text: "away" },
+  { start: 2900, end: 3300, text: "exactly" },
+  { start: 3400, end: 3800, text: "now" },
+];
+const alignedClauses = api.reconcileSegmentedCues(
+  JSON.stringify({
+    cues: [
+      "The cat was going to sleep,",
+      "and the dog ran away.",
+      "Exactly.",
+      "Now.",
+    ],
+  }),
+  editedFrags,
+  "en",
+);
+assert.equal(alignedClauses.length, 4);
+assert.equal(alignedClauses[0].start, 100);
+assert.equal(alignedClauses[0].end, 1400);
+assert.equal(alignedClauses[1].start, 1400);
+assert.equal(alignedClauses[1].end, 2800);
+assert.equal(alignedClauses[2].text, "Exactly.");
+assert.equal(alignedClauses[2].start, 2900);
+assert.equal(alignedClauses[2].end, 3300);
+assert.equal(alignedClauses[3].text, "Now.");
+
+// Coarse multi-word fragment splits proportionally inside the fragment when AI cuts mid-fragment.
+const coarseAligned = api.reconcileSegmentedCues(
+  JSON.stringify({ cues: ["Hello world.", "Goodbye friend."] }),
+  [{ start: 1000, end: 3000, text: "hello world goodbye friend" }],
+  "en",
+);
+assert.equal(coarseAligned.length, 2);
+assert.equal(coarseAligned[0].start, 1000);
+assert.ok(coarseAligned[0].end > 1500 && coarseAligned[0].end < 2300);
+assert.equal(coarseAligned[1].start, coarseAligned[0].end);
+assert.equal(coarseAligned[1].end, 3000);
+
+// Cue erroneously spanning >1000ms silence splits cleanly at exact word boundary preserving AI punctuation.
 const pauseSpanReconciled = api.reconcileSegmentedCues(
-  JSON.stringify({ cues: [{ s: 1000, e: 8500, t: "When we arrived we sat down. Again." }] }),
+  JSON.stringify({ cues: ["When we arrived, we sat down. Again."] }),
   raw,
   "en",
 );
 assert.equal(pauseSpanReconciled.length, 2);
+assert.equal(pauseSpanReconciled[0].text, "When we arrived, we sat down.");
 assert.ok(pauseSpanReconciled[0].end <= 4800);
+assert.equal(pauseSpanReconciled[1].text, "Again.");
 assert.ok(pauseSpanReconciled[1].start >= 7000);
 
-// Hallucinated / wildly diverged text is rejected cleanly.
+// Hallucinated / wildly diverged / translated text is rejected cleanly.
 assert.throws(
-  () => api.reconcileSegmentedCues(JSON.stringify({ cues: [{ s: 1000, e: 4800, t: "x" }] }), raw, "en"),
+  () => api.reconcileSegmentedCues(JSON.stringify({ cues: ["x"] }), raw, "en"),
   /diverged/,
+);
+assert.throws(
+  () => api.reconcileSegmentedCues(JSON.stringify({ cues: ["當我們到達的時候就坐下來了"] }), raw, "en"),
+  /did not match/,
 );
 
 // 5. Track selection, caption URLs, and native bilingual synthesis.
@@ -186,9 +283,9 @@ delete storage["youtube-cache-v1"];
 const twoStageSession = makeSession(raw.slice(0, 4), true, false);
 api.setSession(twoStageSession);
 const runPromise = api.pumpSubtitleQueue(twoStageSession);
-// Stage A: AI segmentation request arrives first
+// Stage A: AI segmentation request arrives first (plain text cues)
 assert.ok(transport.options.data.includes("segmentation"));
-replySegmentation(transport.options, [{ s: 1000, e: 4800, t: "When we arrived, we sat down." }]);
+replySegmentation(transport.options, ["When we arrived, we sat down."]);
 for (let i = 0; i < 15; i++) await Promise.resolve();
 // Stage B: Cue translation arrives next
 const transReq = JSON.parse(transport.options.data);
@@ -207,13 +304,49 @@ await api.pumpSubtitleQueue(cachedSession);
 assert.equal(transport.history.length, reqCountAfter);
 assert.equal(cachedSession.cues[0].translation, "我們到達後便坐下。");
 
+// Multi-window priority: Window 0 cues translate immediately after Window 0 segmentation BEFORE Window 1 segmentation.
+delete storage["youtube-cache-v1"];
+const multiWinFrags = [
+  { start: 0, end: 1800, text: "First window opening sentence." },
+  { start: 22000, end: 24000, text: "Second window opening sentence." },
+];
+const multiSession = {
+  ...makeSession(multiWinFrags, true, false),
+  video: { currentTime: 0, playbackRate: 1 },
+  windows: [
+    { index: 0, start: 0, end: 1800, fragments: [multiWinFrags[0]], done: false, failed: false },
+    { index: 1, start: 22000, end: 24000, fragments: [multiWinFrags[1]], done: false, failed: false },
+  ],
+};
+api.setSession(multiSession);
+const multiRun = api.pumpSubtitleQueue(multiSession);
+assert.ok(transport.options.data.includes("segmentation"));
+assert.ok(transport.options.data.includes("First window"));
+replySegmentation(transport.options, ["First window opening sentence."]);
+for (let i = 0; i < 15; i++) await Promise.resolve();
+// Must translate Window 0 BEFORE prefetching Window 1 segmentation!
+assert.ok(transport.options.data.includes("youtube_subtitle_translations"));
+assert.ok(transport.options.data.includes("First window opening sentence."));
+replyTranslations(transport.options, ["第一個視窗開場白。"]);
+for (let i = 0; i < 15; i++) await Promise.resolve();
+// Now Window 1 segmentation prefetches, then Window 1 translates
+assert.ok(transport.options.data.includes("segmentation"));
+assert.ok(transport.options.data.includes("Second window"));
+replySegmentation(transport.options, ["Second window opening sentence."]);
+for (let i = 0; i < 15; i++) await Promise.resolve();
+assert.ok(transport.options.data.includes("youtube_subtitle_translations"));
+replyTranslations(transport.options, ["第二個視窗開場白。"]);
+await multiRun;
+assert.equal(multiSession.cues[0].translation, "第一個視窗開場白。");
+assert.equal(multiSession.cues[1].translation, "第二個視窗開場白。");
+
 // Invalid segmentation falls back gracefully to baseline cues and still translates!
 delete storage["youtube-cache-v1"];
 const fbFrags = raw.slice(0, 4).map((f) => ({ ...f, start: f.start + 100, end: f.end + 100 }));
 const fallbackSession = makeSession(fbFrags, true, false);
 api.setSession(fallbackSession);
 const fbRun = api.pumpSubtitleQueue(fallbackSession);
-replySegmentation(transport.options, [{ s: 1100, e: 4900, t: "x" }]); // fails coverage check -> marks win.failed
+replySegmentation(transport.options, ["x"]); // fails coverage check -> marks win.failed
 for (let i = 0; i < 15; i++) await Promise.resolve();
 assert.equal(fallbackSession.windows[0].failed, true);
 replyTranslations(transport.options, ["我們到達後便坐下（基線）。"]);
