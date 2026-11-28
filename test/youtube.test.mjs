@@ -38,9 +38,9 @@ const raw = api.parseYoutubeCaptions(json3([
 assert.deepEqual(plain(raw), [
   { start: 1000, end: 1420, text: "When" },
   { start: 1420, end: 1840, text: "we" },
-  { start: 1840, end: 2365, text: "arrived" },
-  { start: 2500, end: 3760, text: "we sat down." },
-  { start: 7000, end: 7450, text: "Again." },
+  { start: 1840, end: 2500, text: "arrived" },
+  { start: 2500, end: 4300, text: "we sat down." },
+  { start: 7000, end: 8500, text: "Again." },
 ]);
 assert.equal(api.parseYoutubeCaptions(json3([event(1000, 2000, "- Really?\n- Yes!")]), false)[0].text, "- Really?\n- Yes!");
 assert.equal(api.joinCaptionText(raw.slice(0, 4)), "When we arrived we sat down.");
@@ -72,22 +72,20 @@ const intraEventTrack = api.parseYoutubeCaptionTrack(json3([
   { tStartMs: 3350, dDurationMs: 2000, segs: [{ utf8: "right", tOffsetMs: 0 }, { utf8: " now", tOffsetMs: 300 }] },
 ]));
 const intraGrouped = api.optimizeSubtitles(intraEventTrack.fragments, "en");
-assert.deepEqual(plain(intraGrouped.map((c) => c.text)), [
-  "Wait a second",
-  "Look over there right now",
+assert.deepEqual(plain(intraGrouped), [
+  { start: 0, end: 2200, text: "Wait a second" },
+  { start: 2200, end: 5350, text: "Look over there right now" },
 ]);
-assert.ok(intraGrouped[0].end <= 1050);
-assert.equal(intraGrouped[1].start, 2200);
 
-// Spoken aAppend:1, single-piece multi-word ASR cap, and standalone punctuation attachment.
+// Spoken aAppend:1, newline aAppend preserving exact dDurationMs, and standalone punctuation attachment.
 const appendAndCap = api.parseYoutubeCaptions(json3([
-  { tStartMs: 0, dDurationMs: 5000, segs: [{ utf8: "thank you", tOffsetMs: 0 }] },
+  { tStartMs: 0, dDurationMs: 2800, segs: [{ utf8: "thank you", tOffsetMs: 0 }] },
   { tStartMs: 1000, dDurationMs: 500, aAppend: 1, segs: [{ utf8: "\n" }] },
   { tStartMs: 3000, dDurationMs: 1200, aAppend: 1, segs: [{ utf8: "next", tOffsetMs: 0 }, { utf8: ".", tOffsetMs: 450 }] },
 ]));
 assert.deepEqual(plain(appendAndCap), [
-  { start: 0, end: 840, text: "thank you" },
-  { start: 3000, end: 3870, text: "next." },
+  { start: 0, end: 2800, text: "thank you" },
+  { start: 3000, end: 4200, text: "next." },
 ]);
 
 // Auto-synced non-ASR tracks (automatic=false) with per-word tOffsetMs preserve word onset times.
@@ -98,11 +96,11 @@ assert.equal(autoSyncedNonAsr.length, 2);
 assert.equal(autoSyncedNonAsr[0].start, 1000);
 assert.equal(autoSyncedNonAsr[1].start, 3200);
 
-// 3. Local acoustic breath-phrase segmentation & reading-tail smoothing.
+// 3. Local acoustic breath-phrase segmentation preserves exact YouTube start/end timestamps.
 const optimized = api.optimizeSubtitles(raw, "en");
 assert.deepEqual(plain(optimized), [
-  { start: 1000, end: 3760, text: "When we arrived we sat down." },
-  { start: 7000, end: 7450, text: "Again." },
+  { start: 1000, end: 4300, text: "When we arrived we sat down." },
+  { start: 7000, end: 8500, text: "Again." },
 ]);
 
 // Hard pause (>=450ms) isolates 1-word exclamations instead of pulling the next sentence early; contiguous words (<=180ms) merge cleanly.
@@ -161,7 +159,7 @@ assert.ok(!jpGrouped[0].text.endsWith("の"));
 assert.equal(jpGrouped[0].start, 0);
 assert.equal(jpGrouped.at(-1).end, 4400);
 
-// Long continuous stream splits within MAX_CUE_DURATION_MS and reading-tail smoothing stays non-overlapping & idempotent.
+// Long continuous stream splits within MAX_CUE_DURATION_MS while keeping exact start/end timestamps.
 const longContinuous = Array.from({ length: 16 }, (_, i) => ({
   start: i * 500,
   end: i * 500 + 480,
@@ -170,19 +168,10 @@ const longContinuous = Array.from({ length: 16 }, (_, i) => ({
 const splitLong = api.optimizeSubtitles(longContinuous, "en");
 assert.ok(splitLong.length >= 2);
 assert.ok(splitLong.every((c) => c.end - c.start <= 4600));
+assert.equal(splitLong[0].start, 0);
+assert.equal(splitLong.at(-1).end, 7980);
 
-const smoothedOnce = api.finalizeSubtitleCues([
-  { start: 1000, end: 2000, text: "First." },
-  { start: 2120, end: 3000, text: "Second." },
-  { start: 4500, end: 5200, text: "Third." },
-]);
-const smoothedTwice = api.finalizeSubtitleCues(smoothedOnce);
-assert.equal(smoothedOnce[0].end, 2120);
-assert.equal(smoothedOnce[1].end, 3450);
-assert.equal(smoothedTwice[1].end, 3450);
-assert.equal("displayEnd" in smoothedOnce[0], false);
-
-// Option A: Smart segmentation ON groups acoustic phrases; OFF keeps raw YouTube event lines 1-to-1.
+// Option A: Smart segmentation ON groups acoustic phrases (preserving exact YouTube start/end); OFF keeps raw YouTube event lines 1-to-1.
 const rawModeTrack = api.parseYoutubeCaptionTrack(json3([
   { tStartMs: 0, dDurationMs: 2500, segs: [{ utf8: "Hello", tOffsetMs: 0 }, { utf8: " world", tOffsetMs: 1200 }] },
   { tStartMs: 3000, dDurationMs: 2000, segs: [{ utf8: "Next", tOffsetMs: 0 }, { utf8: " line", tOffsetMs: 300 }] },
@@ -199,8 +188,15 @@ const smartOffCues = api.buildYoutubeCues({
   rawFragments: rawModeTrack.fragments,
   rawEventCues: rawModeTrack.rawCues,
 });
-assert.deepEqual(plain(smartOnCues.map((c) => c.text)), ["Hello", "world", "Next line"]);
-assert.deepEqual(plain(smartOffCues.map((c) => c.text)), ["Hello world", "Next line"]);
+assert.deepEqual(plain(smartOnCues.map((c) => ({ start: c.start, end: c.end, text: c.text }))), [
+  { start: 0, end: 1200, text: "Hello" },
+  { start: 1200, end: 2500, text: "world" },
+  { start: 3000, end: 5000, text: "Next line" },
+]);
+assert.deepEqual(plain(smartOffCues.map((c) => ({ start: c.start, end: c.end, text: c.text }))), [
+  { start: 0, end: 2500, text: "Hello world" },
+  { start: 3000, end: 5000, text: "Next line" },
+]);
 
 // 4. Track selection, caption URLs, and native bilingual synthesis.
 const videoId = "abcdefghijk";

@@ -97,9 +97,7 @@
       return fragments.map((f) => ({ ...f, done: false, failed: false }));
     }
     if (session.preferences?.smart !== false) {
-      const grouped = optimizeSubtitles(fragments, session.sourceLanguage);
-      const finalized = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(grouped) : grouped;
-      return finalized.map((c) => ({ ...c, done: false, failed: false }));
+      return optimizeSubtitles(fragments, session.sourceLanguage).map((c) => ({ ...c, done: false, failed: false }));
     }
     return (session.rawEventCues || fragments).map((c) => ({ ...c, done: false, failed: false }));
   }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Touch YouTube Translate
 // @namespace    https://github.com/0xh4ku/touch-translate
-// @version      0.3.0
+// @version      0.3.1
 // @description  Private bilingual YouTube captions with acoustic phrase segmentation, smart context, and your own API.
 // @author       HAKU
 // @match        https://www.youtube.com/*
@@ -45,10 +45,6 @@
   const MAX_CUE_DURATION_MS = 4200;
   const HARD_PAUSE_MS = 450;
   const CLAUSE_PAUSE_MS = 250;
-  const CUE_READING_HOLD_MS = 450;
-  const CUE_MIN_READ_MS = 900;
-  const CUE_MAX_HOLD_MS = 800;
-  const CUE_BRIDGE_GAP_MS = 150;
   const TRANSLATE_LOOKAHEAD_MS = 45000;
   const URGENT_CUE_WINDOW_MS = 1500;
   const PAUSE_FOR_TRANSLATION_TIMEOUT_MS = 8000;
@@ -1923,16 +1919,6 @@
       const hasSpokenSegs =
         Array.isArray(event?.segs) &&
         event.segs.some((seg) => typeof seg?.utf8 === "string" && seg.utf8.trim());
-      if (event?.aAppend === 1 && !hasSpokenSegs) {
-        if (Number.isFinite(event.tStartMs)) {
-          for (const tail of [fragments.at(-1), rawEvents.at(-1)]) {
-            if (tail && event.tStartMs >= tail.start + 600 && event.tStartMs < tail.end) {
-              tail.end = event.tStartMs;
-            }
-          }
-        }
-        continue;
-      }
       if (!hasSpokenSegs) continue;
       if (!Number.isFinite(event.tStartMs) || event.tStartMs < 0) continue;
       const nextEvent = data.events[eventIndex + 1];
@@ -1967,13 +1953,9 @@
         eventPieces.push({ text: content, speakerChange });
         const start = event.tStartMs + piece.offset;
         const isLastPiece = index === pieces.length - 1;
-        const nextBoundary = isLastPiece
-          ? Math.max(start + 250, eventRawEnd)
+        const end = isLastPiece
+          ? Math.max(start + 1, eventRawEnd)
           : event.tStartMs + pieces[index + 1].offset;
-        // Apply speech-duration cap uniformly across all offset pieces so intra-event pauses appear.
-        const end = hasWordOffsets
-          ? Math.min(nextBoundary, start + estimateSpeechDurationMs(content))
-          : Math.max(start + 1, nextBoundary);
         if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
         if (PUNCT_ONLY_RE.test(content) && fragments.length) {
           const prev = fragments.at(-1);
@@ -1999,7 +1981,7 @@
         const rawText = joinCaptionText(eventPieces);
         if (rawText) {
           const rawStart = event.tStartMs + (pieces[0]?.offset || 0);
-          const rawEnd = Math.max(rawStart + 250, eventRawEnd);
+          const rawEnd = Math.max(rawStart + 1, eventRawEnd);
           rawEvents.push(
             withCueFlag(
               { start: rawStart, end: rawEnd, text: rawText },
@@ -2027,6 +2009,13 @@
     return parseYoutubeCaptionTrack(text, automatic, language).fragments;
   }
 
+  function speechPauseHintMs(prevStart, prevEnd, prevText, nextStart) {
+    return Math.max(
+      nextStart - prevEnd,
+      nextStart - prevStart - estimateSpeechDurationMs(prevText),
+    );
+  }
+
   function optimizeSubtitles(fragments, language = "") {
     if (!Array.isArray(fragments) || !fragments.length) return [];
     const sample = fragments.slice(0, 10).map((f) => f.text).join(" ");
@@ -2041,13 +2030,14 @@
       if (count <= 0 || !buffer.length) return;
       const chunk = buffer.slice(0, count);
       const lastItem = chunk.at(-1);
-      result.push(
-        withCueFlag(
-          { start: chunk[0].start, end: lastItem.end, text: joinCaptionText(chunk) },
-          "speakerChange",
-          chunk[0].speakerChange,
-        ),
+      const cue = withCueFlag(
+        { start: chunk[0].start, end: lastItem.end, text: joinCaptionText(chunk) },
+        "speakerChange",
+        chunk[0].speakerChange,
       );
+      withCueFlag(cue, "tailStart", lastItem.start);
+      withCueFlag(cue, "tailText", lastItem.text);
+      result.push(cue);
       buffer = buffer.slice(count);
       bufferLen = buffer.reduce((sum, item) => sum + subtitleTextLength(item.text, isCJK), 0);
     };
@@ -2060,7 +2050,7 @@
       for (let k = minK; k <= maxK; k++) {
         const left = buffer[k - 1];
         const right = k < buffer.length ? buffer[k] : nextFrag;
-        const gap = Math.max(0, right.start - left.end);
+        const gap = Math.max(0, speechPauseHintMs(left.start, left.end, left.text, right.start));
         let score = Math.min(600, gap) + k * 0.5;
         if (CLAUSE_END_RE.test(left.text)) score += 320;
         const rFirst = cleanEdgeWord(right.text, true);
@@ -2088,7 +2078,7 @@
       const fragLen = subtitleTextLength(text, isCJK);
       const prev = buffer.at(-1);
       if (prev) {
-        const gap = frag.start - prev.end;
+        const gap = speechPauseHintMs(prev.start, prev.end, prev.text, frag.start);
         const firstWord = cleanEdgeWord(text, true);
         const lastWord = cleanEdgeWord(prev.text, false);
         const hardBreak =
@@ -2103,7 +2093,7 @@
           (!isCJK && SUBTITLE_PAUSE_WORDS.has(firstWord)) ||
           (isCJK && CJK_CLAUSE_STARTERS_RE.test(text));
         const isJpBunsetsu = isCJK && JP_BUNSETSU_END_RE.test(prev.text);
-        const elapsed = prev.end - buffer[0].start;
+        const elapsed = prev.start - buffer[0].start;
         const softBreak =
           notDangling &&
           ((bufferLen >= minSoft && (gap >= CLAUSE_PAUSE_MS || CLAUSE_END_RE.test(prev.text))) ||
@@ -2113,7 +2103,7 @@
           flushSlice();
         } else if (
           bufferLen + fragLen > maxLength ||
-          (buffer.length > 1 && frag.end - buffer[0].start > MAX_CUE_DURATION_MS)
+          (buffer.length > 1 && frag.start - buffer[0].start > MAX_CUE_DURATION_MS)
         ) {
           flushSlice(bestSplitInBuffer(frag));
         }
@@ -2134,8 +2124,8 @@
       }
       const prev = i > 0 ? result[i - 1] : null;
       const next = i + 1 < result.length ? result[i + 1] : null;
-      const prevGap = prev ? cue.start - prev.end : Infinity;
-      const nextGap = next ? next.start - cue.end : Infinity;
+      const prevGap = prev ? speechPauseHintMs(prev.tailStart, prev.end, prev.tailText, cue.start) : Infinity;
+      const nextGap = next ? speechPauseHintMs(cue.tailStart, cue.end, cue.tailText, next.start) : Infinity;
       const canPrev =
         prev &&
         !cue.speakerChange &&
@@ -2149,51 +2139,30 @@
         nextGap <= 180 &&
         len + subtitleTextLength(next.text, isCJK) <= maxLength + 2;
       if (canPrev && (!canNext || prevGap <= nextGap)) {
-        result[i - 1] = withCueFlag(
+        const merged = withCueFlag(
           { start: prev.start, end: cue.end, text: joinCaptionText([prev, cue]) },
           "speakerChange",
           prev.speakerChange,
         );
+        withCueFlag(merged, "tailStart", cue.tailStart);
+        withCueFlag(merged, "tailText", cue.tailText);
+        result[i - 1] = merged;
         result.splice(i, 1);
       } else if (canNext) {
-        result[i] = withCueFlag(
+        const merged = withCueFlag(
           { start: cue.start, end: next.end, text: joinCaptionText([cue, next]) },
           "speakerChange",
           cue.speakerChange,
         );
+        withCueFlag(merged, "tailStart", next.tailStart);
+        withCueFlag(merged, "tailText", next.tailText);
+        result[i] = merged;
         result.splice(i + 1, 1);
       } else {
         i += 1;
       }
     }
     return result;
-  }
-
-  function finalizeSubtitleCues(cues) {
-    if (!Array.isArray(cues) || !cues.length) return [];
-    const sorted = cues
-      .filter((c) => c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start)
-      .map((c) => withCueFlag({ ...c }, "speechEnd", c.speechEnd))
-      .sort((a, b) => a.start - b.start);
-    const finalized = [];
-    for (let i = 0; i < sorted.length; i++) {
-      const cue = sorted[i];
-      const baseEnd = Number.isFinite(cue.speechEnd) ? cue.speechEnd : cue.end;
-      const nextStart = i + 1 < sorted.length ? sorted[i + 1].start : Infinity;
-      const speechEnd = Math.min(baseEnd, nextStart);
-      if (speechEnd <= cue.start) continue;
-      const targetEnd = Math.min(
-        speechEnd + CUE_MAX_HOLD_MS,
-        Math.max(speechEnd + CUE_READING_HOLD_MS, cue.start + CUE_MIN_READ_MS),
-      );
-      const end =
-        nextStart - targetEnd > 0 && nextStart - targetEnd <= CUE_BRIDGE_GAP_MS
-          ? nextStart
-          : Math.min(nextStart, targetEnd);
-      const out = withCueFlag({ ...cue, end }, "speechEnd", speechEnd);
-      finalized.push(withCueFlag(out, "speakerChange", cue.speakerChange));
-    }
-    return finalized;
   }
 
   function loadVideoSummaryCache() {
@@ -2424,12 +2393,11 @@
       }
       if (bestIdx >= 0) buckets[bestIdx].push(target);
     }
-    const mergedCues = cues.map((cue, index) => ({
+    return cues.map((cue, index) => ({
       ...cue,
       translation: joinCaptionText(buckets[index]),
       done: true,
     }));
-    return automatic ? finalizeSubtitleCues(mergedCues) : mergedCues;
   }
 
   // Source: src/youtube/content.js
@@ -2977,9 +2945,7 @@
       return fragments.map((f) => ({ ...f, done: false, failed: false }));
     }
     if (session.preferences?.smart !== false) {
-      const grouped = optimizeSubtitles(fragments, session.sourceLanguage);
-      const finalized = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(grouped) : grouped;
-      return finalized.map((c) => ({ ...c, done: false, failed: false }));
+      return optimizeSubtitles(fragments, session.sourceLanguage).map((c) => ({ ...c, done: false, failed: false }));
     }
     return (session.rawEventCues || fragments).map((c) => ({ ...c, done: false, failed: false }));
   }
@@ -3512,7 +3478,7 @@
   if (globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__) {
     Object.assign(globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__, {
       parseYoutubeCaptions, parseYoutubeCaptionTrack, detectYoutubeCaptionFormat,
-      estimateSpeechDurationMs, optimizeSubtitles, finalizeSubtitleCues, buildYoutubeCues,
+      estimateSpeechDurationMs, optimizeSubtitles, buildYoutubeCues,
       requestVideoSummary, getOrCreateVideoSummary,
       requestSubtitleTranslation, parseSubtitleTranslations,
       subtitleCueCacheKey, mergeBilingualCaptions, joinCaptionText, normalizeCaptionText,
