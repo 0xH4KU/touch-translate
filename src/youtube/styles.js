@@ -29,8 +29,6 @@
       .${SCRIPT_PREFIX}__captions > div { width:fit-content !important; max-width:100% !important; box-sizing:border-box !important; margin:2px auto !important; padding:3px 8px !important; border-radius:4px !important; background:#000c !important; color:#fff !important; }
       .${SCRIPT_PREFIX}__host[data-paused=true] .${SCRIPT_PREFIX}__captions > div { pointer-events:auto !important; -webkit-user-select:text !important; user-select:text !important; cursor:text !important; }
       .${SCRIPT_PREFIX}__captions > div:empty { display:none !important; }
-      .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__prev { opacity:0.86 !important; font-size:0.9em !important; }
-      .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__prev-gap { margin-bottom:6px !important; }
       .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__translation { color:#ffedab !important; }
       .${SCRIPT_PREFIX}__active .ytp-caption-window-container,
       .${SCRIPT_PREFIX}__active .ytm-caption-window-container,

@@ -1,15 +1,3 @@
-  const SEGMENTATION_MEM_CACHE = new Map();
-  const SEGMENTATION_MEM_LIMIT = 120;
-
-  function setMemSegmentedWindow(key, cues) {
-    if (SEGMENTATION_MEM_CACHE.has(key)) SEGMENTATION_MEM_CACHE.delete(key);
-    SEGMENTATION_MEM_CACHE.set(key, cues);
-    if (SEGMENTATION_MEM_CACHE.size > SEGMENTATION_MEM_LIMIT) {
-      const oldest = SEGMENTATION_MEM_CACHE.keys().next().value;
-      SEGMENTATION_MEM_CACHE.delete(oldest);
-    }
-  }
-
   function captionWait(milliseconds, signal) {
     return new Promise((resolve, reject) => {
       const finish = () => { signal.removeEventListener("abort", abort); resolve(); };
@@ -45,7 +33,7 @@
         const forceAi = Boolean(session.preferences?.forceAi);
         if (session.auto && !forceAi && sameLanguage(track.languageCode, targetLanguage)) {
           session.sameLanguageSkipped = true;
-          return { cues: [], windows: [] };
+          return { cues: [] };
         }
         const url = youtubeCaptionUrl(track, snapshot);
         if ((attempted.get(url) || 0) < 3 && (url !== lastUrl || attempt % 10 === 0)) {
@@ -65,6 +53,7 @@
             session.trackKey = youtubeTrackKey(track);
             session.sourceLanguage = track.languageCode;
             session.rawFragments = fragments;
+            session.rawEventCues = parsed.rawCues || fragments;
             session.automatic = track.kind === "asr" || parsed.format === "scrolling-asr";
             session.preSegmented = Boolean(parsed.preSegmented);
             const targetTrack = selectTargetYoutubeTrack(snapshot, track, targetLanguage, forceAi);
@@ -80,25 +69,13 @@
                       session.automatic,
                       track.languageCode,
                     ),
-                    windows: [],
                   };
                 }
               } catch (error) {
                 if (error?.name === "AbortError") throw error;
               }
             }
-            const windows =
-              session.automatic && !session.preSegmented
-                ? buildSegmentationWindows(fragments)
-                : [];
-            const cues = buildBaselineCues(
-              fragments,
-              windows,
-              session.automatic,
-              session.preSegmented,
-              track.languageCode,
-            );
-            return { cues, windows };
+            return { cues: buildYoutubeCues(session) };
           }
         }
         if (!requestedCaptions) {
@@ -114,70 +91,17 @@
     throw new Error(`${lastFailure || "YouTube returned empty captions."} Start playback, turn on CC, then press Retry.`);
   }
 
-  function buildBaselineCues(fragments, windows, automatic, preSegmented, language) {
-    if (automatic && !preSegmented) {
-      const raw = Array.isArray(windows) && windows.length
-        ? windows.flatMap((win) => optimizeSubtitles(win.fragments, language))
-        : optimizeSubtitles(fragments, language);
-      const finalized = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(raw) : raw;
-      return finalized.map((c) => attachCueMeta({ ...c, done: false, failed: false }, c.rawEnd, c.speakerChange));
+  function buildYoutubeCues(session) {
+    const fragments = session.rawFragments || [];
+    if (!session.automatic || session.preSegmented) {
+      return fragments.map((f) => ({ ...f, done: false, failed: false }));
     }
-    const human = fragments.map((f, idx) => {
-      const readMs = typeof minCueReadMs === "function" ? minCueReadMs(f.text) : 1450;
-      const afterNextStart = idx + 2 < fragments.length ? fragments[idx + 2].start : Infinity;
-      const displayEnd =
-        f.end - f.start < readMs
-          ? Math.max(f.end, Math.min(f.start + readMs, afterNextStart))
-          : f.end;
-      return { ...f, displayEnd, done: false, failed: false };
-    });
-    return human;
-  }
-
-  function spliceWindowCues(session, windowStart, windowEnd, nextCues) {
-    const existing = Array.isArray(session.cues) ? session.cues : [];
-    const speechEndOf = (cue) => (Number.isFinite(cue.speechEnd) ? cue.speechEnd : cue.end);
-    const outside = existing.filter((cue) => speechEndOf(cue) <= windowStart || cue.start >= windowEnd);
-    const overlapping = existing.filter((cue) => speechEndOf(cue) > windowStart && cue.start < windowEnd);
-    const translatedById = new Map();
-    for (const cue of overlapping) {
-      if (cue.done && cue.translation) {
-        translatedById.set(`${cue.start}\u0000${speechEndOf(cue)}\u0000${cue.text}`, cue.translation);
-      }
+    if (session.preferences?.smart !== false) {
+      const grouped = optimizeSubtitles(fragments, session.sourceLanguage);
+      const finalized = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(grouped) : grouped;
+      return finalized.map((c) => ({ ...c, done: false, failed: false }));
     }
-    const merged = nextCues.map((cue) => {
-      const saved = translatedById.get(`${cue.start}\u0000${speechEndOf(cue)}\u0000${cue.text}`);
-      const entry = saved
-        ? { ...cue, translation: saved, done: true, failed: false }
-        : { ...cue, done: false, failed: false };
-      return typeof attachCueMeta === "function" ? attachCueMeta(entry, cue.rawEnd, cue.speakerChange) : entry;
-    });
-    const combined = [...outside, ...merged].sort((a, b) => a.start - b.start);
-    session.cues = typeof finalizeSubtitleCues === "function" ? finalizeSubtitleCues(combined) : combined;
-  }
-
-  function isCueBlockedBySegmentation(session, cue) {
-    if (!session.preferences?.smart || !session.automatic || session.preSegmented) return false;
-    if (!Array.isArray(session.windows) || !session.windows.length) return false;
-    const cueEnd = Number.isFinite(cue.speechEnd) ? cue.speechEnd : cue.end;
-    return session.windows.some(
-      (win) => !win.done && !win.failed && win.end > cue.start && win.start < cueEnd,
-    );
-  }
-
-  function nextSegmentationWindow(session, nowMs, rate, maxLookaheadMs = SEGMENT_LOOKAHEAD_MS) {
-    if (!session.preferences?.smart || !session.automatic || session.preSegmented) return null;
-    if (!Array.isArray(session.windows) || !session.windows.length) return null;
-    const lookahead = maxLookaheadMs * rate;
-    return (
-      session.windows.find(
-        (win) =>
-          !win.done &&
-          !win.failed &&
-          win.end > nowMs - 2000 &&
-          win.start <= nowMs + lookahead,
-      ) || null
-    );
+    return (session.rawEventCues || fragments).map((c) => ({ ...c, done: false, failed: false }));
   }
 
   function nextTranslationBatch(session, nowMs, rate) {
@@ -187,12 +111,12 @@
       (cue) =>
         !cue.done &&
         !cue.failed &&
-        (cue.displayEnd ?? cue.end) > nowMs - 2000 &&
-        cue.start <= nowMs + lookahead &&
-        !isCueBlockedBySegmentation(session, cue),
+        cue.end > nowMs + 100 &&
+        cue.start <= nowMs + lookahead,
     );
     if (!pending.length) return [];
-    const maxItems = session.translatedBatches ? TRANSLATE_BATCH_SIZE : FIRST_TRANSLATE_BATCH;
+    const urgent = pending[0].start <= nowMs + URGENT_CUE_WINDOW_MS;
+    const maxItems = urgent ? FIRST_TRANSLATE_BATCH : TRANSLATE_BATCH_SIZE;
     const batch = [];
     let chars = 0;
     for (const cue of pending) {
@@ -202,6 +126,44 @@
       chars += cue.text.length;
     }
     return batch;
+  }
+
+  function pauseForTranslation(session) {
+    if (!session || session !== subtitleSession || !session.video) return;
+    if (!session.pausedForTranslation) {
+      if (session.video.paused !== false || session.video.ended || typeof session.video.pause !== "function") {
+        return;
+      }
+      session.pausedForTranslation = true;
+      session.video.pause();
+    }
+    clearTimeout(session.pauseWaitTimer);
+    session.pauseWaitTimer = setTimeout(() => {
+      resumeIfPausedByUs(session);
+    }, PAUSE_FOR_TRANSLATION_TIMEOUT_MS);
+  }
+
+  function resumeIfPausedByUs(session) {
+    if (!session) return;
+    clearTimeout(session.pauseWaitTimer);
+    session.pauseWaitTimer = null;
+    if (!session.pausedForTranslation) return;
+    session.pausedForTranslation = false;
+    const video = session.video;
+    if (
+      video &&
+      video.isConnected !== false &&
+      !video.ended &&
+      video.paused &&
+      typeof video.play === "function"
+    ) {
+      session.resumingForTranslation = true;
+      try {
+        Promise.resolve(video.play()).catch(() => {});
+      } finally {
+        session.resumingForTranslation = false;
+      }
+    }
   }
 
   function subtitleRetryDelay(attempt = 1, baseMs = SUBTITLE_RETRY_BASE_MS) {
@@ -249,10 +211,15 @@
       session.error ||
       session.seekTimer ||
       session.nativeBilingual ||
-      session.controller.signal.aborted ||
+      session.controller.signal.aborted
+    ) {
+      return;
+    }
+    if (
       session.player?.classList?.contains?.("ad-showing") ||
       session.player?.classList?.contains?.("ad-interrupting")
     ) {
+      resumeIfPausedByUs(session);
       return;
     }
 
@@ -267,7 +234,6 @@
       !session.player?.classList?.contains?.("ad-showing") &&
       !session.player?.classList?.contains?.("ad-interrupting");
 
-    let activeWin = null;
     let activeBatch = [];
 
     try {
@@ -276,15 +242,14 @@
         const curRate = Math.min(4, Math.max(1, Number(session.video?.playbackRate) || 1));
 
         if (session.preferences?.smartContext && !session.summaryAttempted) {
-          await ensureVideoSummary(session);
-          if (!current()) return;
+          void ensureVideoSummary(session).catch(() => {});
         }
 
         const ctxHash = sessionContextHash(session);
         const cacheSnapshot = loadCache();
         let cacheHydrated = false;
         for (const cue of session.cues || []) {
-          if (cue.done || cue.end <= curTimeMs - 2000) continue;
+          if (cue.done || cue.end <= curTimeMs) continue;
           if (cue.start > curTimeMs + TRANSLATE_LOOKAHEAD_MS * curRate) break;
           const cueKey = subtitleCueCacheKey(cue.text, session.settings, ctxHash);
           const cachedCue = cacheSnapshot[cueKey];
@@ -298,66 +263,21 @@
           renderSubtitles(session);
         }
 
-        // 1. Segment an unsegmented window that immediately covers current playback
-        activeWin = nextSegmentationWindow(session, curTimeMs, curRate, 3000);
-        if (activeWin) {
-          activeBatch = [];
-        } else {
-          // 2. Translate already-segmented imminent cues before prefetching further windows
-          activeBatch = nextTranslationBatch(session, curTimeMs, curRate);
-          // 3. Prefetch segmentation for the next window within lookahead
-          if (!activeBatch.length) {
-            activeWin = nextSegmentationWindow(session, curTimeMs, curRate, SEGMENT_LOOKAHEAD_MS);
-          }
-        }
-        if (!activeWin && !activeBatch.length) {
+        activeBatch = nextTranslationBatch(session, curTimeMs, curRate);
+        if (!activeBatch.length) {
+          resumeIfPausedByUs(session);
           if (subtitleView && !subtitleView.status.dataset.error?.includes("true")) setSubtitleStatus("");
           return;
         }
 
-        if (activeWin) {
-          const segKey = segmentationCacheKey(activeWin.fragments, session.sourceLanguage, session.settings);
-          const cachedSeg = SEGMENTATION_MEM_CACHE.get(segKey);
-          let segmented = null;
-          if (Array.isArray(cachedSeg) && cachedSeg.length) {
-            segmented = cachedSeg.map((c) =>
-              typeof attachCueMeta === "function" ? attachCueMeta({ ...c }, c.rawEnd, c.speakerChange) : { ...c },
-            );
-          } else {
-            if (curTimeMs >= activeWin.start - 5000) setSubtitleStatus("Segmenting captions…");
-            session.request = requestAiSegmentation(activeWin.fragments, session.sourceLanguage, session.settings);
-            try {
-              segmented = await session.request.promise;
-              if (!current()) return;
-              setMemSegmentedWindow(
-                segKey,
-                segmented.map((c) =>
-                  typeof attachCueMeta === "function"
-                    ? attachCueMeta({ start: c.start, end: c.end, text: c.text }, c.rawEnd, c.speakerChange)
-                    : { start: c.start, end: c.end, text: c.text },
-                ),
-              );
-            } catch (error) {
-              if (!current()) return;
-              if (error?.code === "TRANSLATION_RESPONSE_ERROR") {
-                activeWin.failed = true;
-                setSubtitleStatus("");
-                continue;
-              }
-              throw error;
-            }
-          }
-          if (!current()) return;
-          spliceWindowCues(session, activeWin.start, activeWin.end, segmented);
-          activeWin.done = true;
-          session.retryCount = 0;
-          if (typeof renderSubtitles === "function") renderSubtitles(session);
-          setSubtitleStatus("");
-          continue;
+        const isUrgent = activeBatch[0].start <= curTimeMs + URGENT_CUE_WINDOW_MS;
+        if (isUrgent) {
+          pauseForTranslation(session);
+          setSubtitleStatus("Translating nearby captions…");
+        } else {
+          resumeIfPausedByUs(session);
         }
 
-        // Stage B: Translate batch of segmented cues with neighboring read-only context
-        if (curTimeMs >= activeBatch[0].start - 3000) setSubtitleStatus("Translating nearby captions…");
         const firstIdx = session.cues.indexOf(activeBatch[0]);
         const lastIdx = session.cues.indexOf(activeBatch.at(-1));
         const contextBefore =
@@ -428,15 +348,13 @@
         session.translatedBatches = (session.translatedBatches || 0) + 1;
         session.retryCount = 0;
         if (typeof renderSubtitles === "function") renderSubtitles(session);
+        if (isUrgent) resumeIfPausedByUs(session);
         setSubtitleStatus("");
       }
     } catch (error) {
       if (current() && error.name !== "AbortError") {
-        if (activeWin && !activeBatch.length) {
-          // Do not mark activeWin.failed on transient network error so retry can segment it
-        } else {
-          activeBatch.forEach((cue) => { cue.failed = true; });
-        }
+        activeBatch.forEach((cue) => { cue.failed = true; });
+        resumeIfPausedByUs(session);
         session.error = error;
         session.retryCount = (session.retryCount || 0) + 1;
         setSubtitleStatus(redactProviderDiagnostic(errorMessageFor(error), session.settings.apiKey), true);
@@ -458,22 +376,23 @@
   function stopYoutubeSubtitles(message = "") {
     subtitleIntent++;
     const session = subtitleSession;
-    subtitleSession = null;
     if (session) {
+      resumeIfPausedByUs(session);
+      subtitleSession = null;
       clearTimeout(session.renderTimer);
       session.controller.abort();
       cancelSubtitleRequest(session);
       for (const [type, handler] of session.listeners) session.video.removeEventListener(type, handler);
       session.player.classList.remove(`${SCRIPT_PREFIX}__active`);
       void captionBridgeRequest("restore", { videoId: session.videoId }).catch(() => {});
+    } else {
+      subtitleSession = null;
     }
     if (subtitleView) {
       subtitleView.trigger.dataset.active = "false";
       subtitleView.toggle.textContent = "Translate CC";
       subtitleView.toggle.setAttribute("aria-pressed", "false");
       subtitleView.captions.hidden = true;
-      if (subtitleView.prevSource) subtitleView.prevSource.textContent = "";
-      if (subtitleView.prevTranslation) subtitleView.prevTranslation.textContent = "";
       subtitleView.source.textContent = subtitleView.translation.textContent = "";
       setSubtitleStatus(message);
     }
@@ -521,13 +440,15 @@
         preferences: { ...view.preferences },
         controller: new AbortController(),
         cues: [],
-        windows: [],
         listeners: [],
         generation: 0,
         running: false,
         request: null,
         error: null,
         seekTimer: null,
+        pauseWaitTimer: null,
+        pausedForTranslation: false,
+        resumingForTranslation: false,
         translatedBatches: 0,
         videoTitle: "",
         videoSummary: "",
@@ -542,7 +463,6 @@
         return;
       }
       session.cues = loaded.cues;
-      session.windows = loaded.windows;
       if (!session.nativeBilingual && hasNativeTarget) {
         if (auto === true) { stopYoutubeSubtitles(); return; }
         const ready = await readySettings();
@@ -574,7 +494,15 @@
         if (!session.seekTimer) void pumpSubtitleQueue(session);
       });
       listen("timeupdate", () => { renderSubtitles(session); void pumpSubtitleQueue(session); });
-      listen("play", () => { renderSubtitles(session); void pumpSubtitleQueue(session); });
+      listen("play", () => {
+        if (session.pausedForTranslation && !session.resumingForTranslation) {
+          session.pausedForTranslation = false;
+          clearTimeout(session.pauseWaitTimer);
+          session.pauseWaitTimer = null;
+        }
+        renderSubtitles(session);
+        void pumpSubtitleQueue(session);
+      });
       listen("pause", () => { clearTimeout(session.renderTimer); renderSubtitles(session); });
       listen("ratechange", () => { renderSubtitles(session); void pumpSubtitleQueue(session); });
       session.player.classList.add(`${SCRIPT_PREFIX}__active`);
@@ -619,17 +547,7 @@
     }
     cancelSubtitleRequest(session);
     session.error = null;
-    session.windows =
-      session.automatic && !session.preSegmented
-        ? buildSegmentationWindows(session.rawFragments)
-        : [];
-    session.cues = buildBaselineCues(
-      session.rawFragments,
-      session.windows,
-      session.automatic,
-      session.preSegmented,
-      session.sourceLanguage,
-    );
+    session.cues = buildYoutubeCues(session);
     renderSubtitles(session);
     setSubtitleStatus("Translating nearby captions…");
     void pumpSubtitleQueue(session);

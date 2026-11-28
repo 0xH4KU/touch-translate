@@ -2,16 +2,15 @@
   if (globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__) {
     Object.assign(globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__, {
       parseYoutubeCaptions, parseYoutubeCaptionTrack, detectYoutubeCaptionFormat,
-      optimizeSubtitles, finalizeSubtitleCues, buildSegmentationWindows,
-      alignSegmentedCues, reconcileSegmentedCues,
-      requestAiSegmentation, requestVideoSummary, getOrCreateVideoSummary,
+      estimateSpeechDurationMs, optimizeSubtitles, finalizeSubtitleCues, buildYoutubeCues,
+      requestVideoSummary, getOrCreateVideoSummary,
       requestSubtitleTranslation, parseSubtitleTranslations,
-      subtitleCueCacheKey, segmentationCacheKey, spliceWindowCues,
-      mergeBilingualCaptions, joinCaptionText, normalizeCaptionText,
+      subtitleCueCacheKey, mergeBilingualCaptions, joinCaptionText, normalizeCaptionText,
       youtubeRouteInfo, youtubeVideoId, selectYoutubeTrack, selectTargetYoutubeTrack,
       sameLanguage, youtubeCaptionUrl, youtubeTrackKey,
       captionBridgeRequest, youtubeCaptionBridge, installCaptionBridge,
-      subtitleAtTime, activeSubtitlesAtTime, nextSubtitleBoundaryMs, nextSegmentationWindow, nextTranslationBatch,
+      subtitleAtTime, nextSubtitleBoundaryMs, nextTranslationBatch,
+      pauseForTranslation, resumeIfPausedByUs,
       subtitleRetryDelay, cancelSubtitleRequest, pumpSubtitleQueue, loadYoutubeCaptions,
       loadSubtitlePreferences, startYoutubeSubtitles, stopYoutubeSubtitles,
       retryYoutubeSubtitles, resegmentYoutubeSubtitles, refreshYoutubeSmartContext,
@@ -22,6 +21,7 @@
       setSession: (session) => {
         clearTimeout(subtitleSession?.retryTimer);
         clearTimeout(subtitleSession?.seekTimer);
+        clearTimeout(subtitleSession?.pauseWaitTimer);
         subtitleSession = session;
       },
     });
