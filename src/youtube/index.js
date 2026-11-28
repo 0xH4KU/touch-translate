@@ -2,7 +2,9 @@
   if (globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__) {
     Object.assign(globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__, {
       parseYoutubeCaptions, parseYoutubeCaptionTrack, detectYoutubeCaptionFormat,
-      estimateSpeechDurationMs, optimizeSubtitles, buildYoutubeCues,
+      parseScrollingAsrEvents, optimizeSubtitles, buildYoutubeCues,
+      reconcileSegmentedCues, requestAiSegmentation, segmentationCacheKey,
+      findNextSegmentationChunk, spliceSegmentedCues,
       requestVideoSummary, getOrCreateVideoSummary,
       requestSubtitleTranslation, parseSubtitleTranslations,
       subtitleCueCacheKey, mergeBilingualCaptions, joinCaptionText, normalizeCaptionText,

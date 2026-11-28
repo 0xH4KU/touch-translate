@@ -64,6 +64,15 @@ export async function runYoutubeBrowserChecks(source) {
   const reply = (request, translation = "測試字幕譯文") => {
     const body = JSON.parse(request.options.data);
     const sys = body.messages[0].content;
+    if (sys.includes("segmentation expert")) {
+      const marker = body.messages[1].content.indexOf(":\n");
+      const jsonStr = marker >= 0 ? body.messages[1].content.slice(marker + 2) : body.messages[1].content;
+      const frags = JSON.parse(jsonStr);
+      request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
+        content: JSON.stringify({ cues: frags }),
+      } }] }) });
+      return;
+    }
     if (sys.includes("Summarize the following video transcript")) {
       request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
         content: JSON.stringify({ summary: "Fixture summary about captions." }),
@@ -158,7 +167,7 @@ export async function runYoutubeBrowserChecks(source) {
     assert(view.translation.textContent.includes("<img"), "API output must render as literal text");
     assert(!view.captions.querySelector("img") && !window.subtitleXss, "Caption text must never become HTML");
     assert(getComputedStyle(document.querySelector(".ytp-caption-window-container")).visibility === "hidden", "Native page captions must be hidden while the overlay is active");
-    assert(requests.length <= 6, "Only the current look-ahead window should be segmented/translated");
+    assert(requests.length <= 8, "Only the current look-ahead window should be segmented/translated");
     assert(Object.keys(store["youtube-cache-v1"]).length > 0, "Successful batches must be cached");
     assert(!JSON.stringify(store["youtube-cache-v1"]).includes("A complete caption"), "Unnecessary raw text must not leak when avoidable");
   });
