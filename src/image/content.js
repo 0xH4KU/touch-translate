@@ -392,6 +392,16 @@
     }
   }
 
+  function pinVisuals(isActive, hasSelection) {
+    return {
+      badgeOpacity: isActive ? "1" : hasSelection ? "0.64" : "0.94",
+      boxColor: "#fbbf24",
+      pinFill: isActive ? "#f59e0b" : "rgba(20, 22, 30, 0.78)",
+      pinStroke: isActive ? "#ffffff" : "rgba(255, 255, 255, 0.56)",
+      textColor: isActive ? "#111216" : "#ffffff",
+    };
+  }
+
   function applySpotlightToSvg(svgRoot, activeLabel = "") {
     if (!svgRoot) return;
     const active = String(activeLabel || "");
@@ -404,16 +414,14 @@
       const isActive = Boolean(active && region === active);
       if (isActive) group.setAttribute?.("data-active", "true");
       else group.removeAttribute?.("data-active");
-      const boxColor = "#f59e0b";
-      const pinFill = isActive ? "#f59e0b" : "#18181f";
-      const pinStroke = isActive ? "#ffffff" : "rgba(255, 255, 255, 0.72)";
-      const badgeOpacity = isActive ? "1" : hasSelection ? "0.52" : "0.88";
+      const { boxColor, pinFill, pinStroke, badgeOpacity, textColor } =
+        pinVisuals(isActive, hasSelection);
       const rects = group.querySelectorAll?.("rect") || [];
       if (rects[0]) {
         rects[0].setAttribute?.("fill", boxColor);
-        rects[0].setAttribute?.("fill-opacity", isActive ? "0.14" : "0");
+        rects[0].setAttribute?.("fill-opacity", isActive ? "0.16" : "0");
         rects[0].setAttribute?.("stroke", boxColor);
-        rects[0].setAttribute?.("stroke-opacity", isActive ? "0.95" : "0");
+        rects[0].setAttribute?.("stroke-opacity", isActive ? "0.96" : "0");
       }
       if (rects[1]) {
         rects[1].setAttribute?.("fill", pinFill);
@@ -422,6 +430,7 @@
       }
       const textNode = group.querySelector?.("text");
       if (textNode) {
+        textNode.setAttribute?.("fill", textColor);
         textNode.setAttribute?.("opacity", badgeOpacity);
       }
     }
@@ -476,12 +485,30 @@
       class: IMAGE_REGIONS_CLASS,
       viewBox: `0 0 ${width} ${height}`,
     });
+    const filterId = `${SCRIPT_PREFIX}-pin-shadow`;
+    const defs = createSvgElement("defs");
+    const filter = createSvgElement("filter", {
+      id: filterId,
+      x: "-30%",
+      y: "-30%",
+      width: "160%",
+      height: "180%",
+    });
+    const dropShadow = createSvgElement("feDropShadow", {
+      dx: "0",
+      dy: "2",
+      stdDeviation: "2.6",
+      "flood-color": "#000000",
+      "flood-opacity": "0.42",
+    });
+    filter.append?.(dropShadow);
+    defs.append?.(filter);
+    svg.append?.(defs);
+
     const groups = items.map((item) => {
       const isActive = active === item.label;
-      const boxColor = "#f59e0b";
-      const pinFill = isActive ? "#f59e0b" : "#18181f";
-      const pinStroke = isActive ? "#ffffff" : "rgba(255, 255, 255, 0.72)";
-      const badgeOpacity = isActive ? "1" : hasSelection ? "0.52" : "0.88";
+      const { boxColor, pinFill, pinStroke, badgeOpacity, textColor } =
+        pinVisuals(isActive, hasSelection);
       const groupAttrs = {
         class: IMAGE_REGION_CLASS,
         "data-region": item.label,
@@ -491,11 +518,11 @@
       if (group.dataset) group.dataset.region = item.label;
       const boxRect = createSvgElement("rect", {
         fill: boxColor,
-        "fill-opacity": isActive ? "0.14" : "0",
+        "fill-opacity": isActive ? "0.16" : "0",
         height: item.boxHeight,
-        rx: 6,
+        rx: 8,
         stroke: boxColor,
-        "stroke-opacity": isActive ? "0.95" : "0",
+        "stroke-opacity": isActive ? "0.96" : "0",
         "stroke-width": item.strokeWidth,
         width: item.boxWidth,
         x: item.x,
@@ -503,6 +530,7 @@
       });
       const labelRect = createSvgElement("rect", {
         fill: pinFill,
+        filter: `url(#${filterId})`,
         height: item.labelHeight,
         opacity: badgeOpacity,
         rx: Math.round(item.labelHeight / 2),
@@ -517,7 +545,7 @@
         item.labelHeight / 2 +
         Math.round(item.fontSize * 0.35);
       const text = createSvgElement("text", {
-        fill: "#ffffff",
+        fill: textColor,
         "font-family": "-apple-system, BlinkMacSystemFont, sans-serif",
         "font-size": item.fontSize,
         "font-weight": 700,

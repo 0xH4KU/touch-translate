@@ -49,6 +49,10 @@
     counterWrap.append(statusDot, counter);
 
     const barActions = document.createElement("div");
+    barActions.className = `${SCRIPT_PREFIX}__viewer-actions`;
+
+    const pillGroup = document.createElement("div");
+    pillGroup.className = `${SCRIPT_PREFIX}__viewer-pill-group`;
 
     const togglePinsBtn = document.createElement("button");
     togglePinsBtn.type = "button";
@@ -73,7 +77,8 @@
     closeBtn.setAttribute("aria-label", "Close viewer");
     closeBtn.textContent = "✕";
 
-    barActions.append(togglePinsBtn, resetZoomBtn, clearBtn, closeBtn);
+    pillGroup.append(togglePinsBtn, resetZoomBtn, clearBtn);
+    barActions.append(pillGroup, closeBtn);
     topBar.append(counterWrap, barActions);
 
     // Zoom & pan stage
@@ -104,6 +109,7 @@
     sheetHeader.dataset.sheetHeader = "";
 
     const navGroup = document.createElement("div");
+    navGroup.className = `${SCRIPT_PREFIX}__viewer-stepper`;
     const prevBtn = document.createElement("button");
     prevBtn.type = "button";
     prevBtn.dataset.action = "prev-region";
@@ -119,6 +125,7 @@
 
     const hasSource = regions.some((region) => normalizeText(region?.source));
     const sheetActions = document.createElement("div");
+    sheetActions.className = `${SCRIPT_PREFIX}__viewer-sheet-actions`;
 
     const sourceBtn = document.createElement("button");
     sourceBtn.type = "button";
@@ -226,6 +233,8 @@
         `translate3d(${Math.round(panX)}px, ${Math.round(panY)}px, 0) scale(${Math.round(scale * 1000) / 1000})`,
         "important",
       );
+      if (scale > 1.01) dialog.setAttribute?.("data-zoomed", "true");
+      else dialog.removeAttribute?.("data-zoomed");
       resetZoomBtn.hidden = scale <= 1.01;
       resetZoomBtn.textContent = `${Math.round(scale * 100)}%`;
       syncPinScale();
@@ -258,11 +267,18 @@
       const rect = stage.getBoundingClientRect?.();
       const width = Number(rect?.width) || 0;
       const height = Number(rect?.height) || 0;
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(stage) : null;
+      const padLeft = parseFloat(cs?.paddingLeft) || 0;
+      const padRight = parseFloat(cs?.paddingRight) || 0;
+      const padTop = parseFloat(cs?.paddingTop) || 0;
+      const padBottom = parseFloat(cs?.paddingBottom) || 0;
+      const innerW = Math.max(0, width - padLeft - padRight);
+      const innerH = Math.max(0, height - padTop - padBottom);
       return {
-        height,
-        width,
-        x: (Number(rect?.left) || 0) + width / 2,
-        y: (Number(rect?.top) || 0) + height / 2,
+        height: innerH,
+        width: innerW,
+        x: (Number(rect?.left) || 0) + padLeft + innerW / 2,
+        y: (Number(rect?.top) || 0) + padTop + innerH / 2,
       };
     };
 
@@ -375,6 +391,18 @@
     prevBtn.addEventListener?.("click", () => stepRegion(-1));
     nextBtn.addEventListener?.("click", () => stepRegion(1));
 
+    let copyTimer;
+    const markCopied = () => {
+      clearTimeout(copyTimer);
+      copyBtn.textContent = "Copied";
+      copyBtn.setAttribute?.("data-copied", "true");
+      copyTimer = setTimeout(() => {
+        copyBtn.textContent = "Copy";
+        copyBtn.removeAttribute?.("data-copied");
+      }, 1200);
+      toast("Copied translation");
+    };
+
     copyBtn.addEventListener?.("click", async (event) => {
       event.stopPropagation?.();
       const idx = state?.activeRegion
@@ -385,11 +413,11 @@
       try {
         if (navigator?.clipboard?.writeText) await navigator.clipboard.writeText(text);
         else if (typeof GM_setClipboard === "function") GM_setClipboard(text, "text");
-        toast("Copied translation");
+        markCopied();
       } catch {
         if (typeof GM_setClipboard === "function") {
           GM_setClipboard(text, "text");
-          toast("Copied translation");
+          markCopied();
         }
       }
     });
@@ -639,11 +667,46 @@
       { passive: false },
     );
 
+    let mousePan = null;
+    const onMouseMove = (event) => {
+      if (!mousePan) return;
+      const next = clampPan(
+        mousePan.startPanX + (event.clientX - mousePan.startX),
+        mousePan.startPanY + (event.clientY - mousePan.startY),
+        scale,
+      );
+      panX = next.x;
+      panY = next.y;
+      updateTransform();
+    };
+    const onMouseUp = () => {
+      if (!mousePan) return;
+      mousePan = null;
+      stage.removeAttribute?.("data-dragging");
+    };
+    stage.addEventListener?.("mousedown", (event) => {
+      if (event.button !== 0 || scale <= 1.01) return;
+      if (event.target?.closest?.(`.${IMAGE_REGION_CLASS}`)) return;
+      event.preventDefault?.();
+      mousePan = {
+        startPanX: panX,
+        startPanY: panY,
+        startX: event.clientX,
+        startY: event.clientY,
+      };
+      stage.setAttribute?.("data-dragging", "true");
+    });
+    globalThis.addEventListener?.("mousemove", onMouseMove);
+    globalThis.addEventListener?.("mouseup", onMouseUp);
+
     activeImageViewer = {
       cleanup() {
+        clearTimeout(copyTimer);
         resizeObserver?.disconnect();
         viewerImg.removeEventListener?.("load", syncRegions);
         globalThis.removeEventListener?.("resize", syncRegions);
+        globalThis.removeEventListener?.("mousemove", onMouseMove);
+        globalThis.removeEventListener?.("mouseup", onMouseUp);
       },
       dialog,
       img,

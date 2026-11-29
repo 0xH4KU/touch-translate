@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="zh-Hant" data-backdrop="vibrant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Touch Image Translate — UI Preview Workbench</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: radial-gradient(circle at 15% 15%, #3b1d6a 0%, transparent 45%),
+            radial-gradient(circle at 85% 20%, #9b1d5a 0%, transparent 42%),
+            radial-gradient(circle at 65% 85%, #0c4a6e 0%, transparent 50%),
+            linear-gradient(155deg, #0b1021 0%, #160d2c 48%, #091826 100%);
+      --card-bg: rgba(255, 255, 255, 0.08);
+      --card-border: rgba(255, 255, 255, 0.16);
+      --text-main: #f5f5f7;
+      --text-muted: rgba(245, 245, 247, 0.72);
+      --chip-bg: rgba(255, 255, 255, 0.12);
+    }
+    html[data-backdrop="light"] {
+      color-scheme: light;
+      --bg: radial-gradient(circle at 18% 18%, #fde68a 0%, transparent 45%),
+            radial-gradient(circle at 84% 16%, #fbcfe8 0%, transparent 44%),
+            radial-gradient(circle at 50% 85%, #bae6fd 0%, transparent 50%),
+            linear-gradient(160deg, #f8fafc 0%, #eef2ff 52%, #fef3c7 100%);
+      --card-bg: rgba(255, 255, 255, 0.72);
+      --card-border: rgba(15, 23, 42, 0.12);
+      --text-main: #0f172a;
+      --text-muted: rgba(15, 23, 42, 0.68);
+      --chip-bg: rgba(15, 23, 42, 0.08);
+    }
+    html[data-backdrop="dark"] {
+      color-scheme: dark;
+      --bg: linear-gradient(180deg, #09090d 0%, #12131a 60%, #0b0c10 100%);
+      --card-bg: rgba(255, 255, 255, 0.045);
+      --card-border: rgba(255, 255, 255, 0.1);
+      --text-main: #f3f3f5;
+      --text-muted: rgba(243, 243, 245, 0.62);
+      --chip-bg: rgba(255, 255, 255, 0.09);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: var(--bg);
+      background-attachment: fixed;
+      color: var(--text-main);
+      font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", sans-serif;
+      padding: 28px 20px 104px;
+    }
+    .page {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: grid;
+      gap: 24px;
+    }
+    .hero {
+      padding: 28px;
+      border-radius: 24px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      backdrop-filter: blur(18px);
+      display: grid;
+      gap: 10px;
+    }
+    .eyebrow {
+      font: 700 11.5px/1.2 -apple-system, BlinkMacSystemFont, sans-serif;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: #f59e0b;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(1.6rem, 3.2vw, 2.3rem);
+      line-height: 1.12;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0;
+      max-width: 68ch;
+      color: var(--text-muted);
+    }
+    .section-title {
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: var(--text-main);
+    }
+    .scenes-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+    }
+    .scene-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px;
+      border-radius: 18px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+    }
+    .scene-card img {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      object-fit: cover;
+      border-radius: 12px;
+      display: block;
+      cursor: pointer;
+      background: rgba(0, 0, 0, 0.25);
+    }
+    .scene-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .scene-meta strong { font-size: 13.5px; }
+    .scene-meta span {
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--chip-bg);
+      color: var(--text-muted);
+    }
+    .scene-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 14px;
+    }
+    .state-card {
+      padding: 12px;
+      border-radius: 16px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .state-card img {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      object-fit: cover;
+      border-radius: 10px;
+      display: block;
+    }
+    .state-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .editorial-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 16px;
+    }
+    .editorial-block {
+      padding: 18px;
+      border-radius: 18px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+    }
+    .editorial-block h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .editorial-block p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    .preview-toolbar {
+      position: fixed;
+      left: 50%;
+      bottom: max(14px, env(safe-area-inset-bottom, 14px));
+      transform: translateX(-50%);
+      z-index: 2147483640;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      max-width: calc(100vw - 24px);
+      padding: 8px 10px;
+      border-radius: 18px;
+      background: rgba(18, 20, 28, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      -webkit-backdrop-filter: blur(22px) saturate(180%);
+      backdrop-filter: blur(22px) saturate(180%);
+      color: #f5f5f7;
+    }
+    .preview-toolbar button {
+      appearance: none;
+      min-height: 32px;
+      padding: 0 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.1);
+      color: #f5f5f7;
+      font: 600 12px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .preview-toolbar button:hover {
+      background: rgba(255, 255, 255, 0.2);
+    }
+    .preview-toolbar button[data-active="true"] {
+      background: #f59e0b;
+      border-color: #fbbf24;
+      color: #111216;
+    }
+    .toolbar-sep {
+      width: 1px;
+      height: 18px;
+      background: rgba(255, 255, 255, 0.18);
+      margin: 0 2px;
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <section class="hero">
+      <div class="eyebrow">Touch Image Translate • Live Workbench</div>
+      <h1>Image Translate Frosted Glass UI Preview</h1>
+      <p>
+        此頁面直接載入 <code>/live/touch-image-translate.user.js</code> 即時編譯版本。背後色彩豐富的網頁用來測試全螢幕 Viewer 的毛玻璃透射、模糊與對比度；關閉 Viewer 後可查看圖片按鈕狀態與各測試情境。
+      </p>
+    </section>
+
+    <section>
+      <h2 class="section-title">Sample Scenes（點擊圖片或下方工具列開啟 Viewer）</h2>
+      <div class="scenes-grid" id="scenes-grid"></div>
+    </section>
+
+    <section>
+      <h2 class="section-title">Overlay Button States Gallery</h2>
+      <div class="gallery-grid" id="states-gallery"></div>
+    </section>
+
+    <section class="editorial-grid">
+      <div class="editorial-block">
+        <h3>Vibrant Backdrop Material</h3>
+        <p>高飽和漸層背景與文字卡片能立即顯現毛玻璃背板、頂部浮動膠囊與底部浮動面板的階層感與霧面反射。</p>
+      </div>
+      <div class="editorial-block">
+        <h3>Bright Manga Stress Test</h3>
+        <p>淺色漫畫頁用來驗證亮底圖片上的 Spotlight Pins 與翻譯卡片字體對比度，確保高光環境下依舊清晰易讀。</p>
+      </div>
+      <div class="editorial-block">
+        <h3>Live Iteration Ready</h3>
+        <p>修改 <code>src/image/styles.js</code>、<code>viewer.js</code> 或 <code>content.js</code> 後只需重新整理頁面即可看到最新畫面。</p>
+      </div>
+    </section>
+  </main>
+
+  <div class="preview-toolbar" data-touch-translate-ui="">
+    <button type="button" data-open-scene="poster">Poster</button>
+    <button type="button" data-open-scene="manga">Manga</button>
+    <button type="button" data-open-scene="single">Single</button>
+    <button type="button" data-open-scene="dense">Dense</button>
+    <span class="toolbar-sep" aria-hidden="true"></span>
+    <button type="button" data-tool="settings">Settings</button>
+    <button type="button" data-tool="ocr">OCR</button>
+    <button type="button" data-tool="error">Error</button>
+    <button type="button" data-tool="toast">Toast</button>
+    <span class="toolbar-sep" aria-hidden="true"></span>
+    <button type="button" data-theme="vibrant" data-active="true">Vibrant</button>
+    <button type="button" data-theme="light">Light</button>
+    <button type="button" data-theme="dark">Dark</button>
+  </div>
+
+  <script type="module">
+    const params = new URLSearchParams(location.search);
+    const response = await fetch("/live/touch-image-translate.user.js", { cache: "no-store" });
+    if (!response.ok) throw new Error(`Failed to load live userscript: ${response.status}`);
+    let source = await response.text();
+    source = source.replace(
+      "  // Test interface",
+      `  globalThis.previewImageUi = { openImageViewer, closeImageViewer, ensureImageOverlay, setImageButtonState, setActiveImageRegion, syncImageOverlay, configureSettings, configureOcrSettings, toast, showErrorDialog };\n  // Test interface`,
+    );
+
+    const store = {
+      "settings-v1": {
+        apiFormat: "chat-completions",
+        baseURL: "https://api.example.invalid/v1",
+        model: "gpt-4.1-mini",
+        apiKey: "preview-synthetic-key",
+        targetLanguage: "zh-TW",
+        thinkingLevel: "low",
+      },
+      "ocr-settings-v1": {
+        provider: "none",
+        apiKey: "",
+        endpoint: "",
+      },
+    };
+
+    new Function(
+      "GM_getValue",
+      "GM_setValue",
+      "GM_deleteValue",
+      "GM_registerMenuCommand",
+      "GM_setClipboard",
+      "GM_xmlhttpRequest",
+      "GM_info",
+      "GM_addElement",
+      source,
+    )(
+      (key, fallback) => structuredClone(store[key] ?? fallback),
+      (key, value) => { store[key] = structuredClone(value); },
+      (key) => { delete store[key]; },
+      () => {},
+      () => {},
+      () => ({ abort() {} }),
+      { script: { version: "preview" } },
+      (tag, attributes) => {
+        const el = Object.assign(document.createElement(tag), attributes);
+        document.head.append(el);
+        return el;
+      },
+    );
+
+    const ui = globalThis.previewImageUi;
+
+    function makeCanvasImage(width, height, paint) {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      paint(ctx, width, height);
+      return canvas.toDataURL("image/png");
+    }
+
+    function drawBox(ctx, box, width, height, fill, stroke) {
+      const [ymin, xmin, ymax, xmax] = box;
+      const x = (xmin / 1000) * width;
+      const y = (ymin / 1000) * height;
+      const w = ((xmax - xmin) / 1000) * width;
+      const h = ((ymax - ymin) / 1000) * height;
+      ctx.save();
+      ctx.fillStyle = fill;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 14);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      return { x, y, w, h };
+    }
+
+    const SCENES = {
+      poster: {
+        title: "Tokyo Night Poster",
+        badge: "4 regions",
+        description: "深色霓虹海報搭配日文原文與繁中譯文。",
+        src: makeCanvasImage(960, 1280, (ctx, w, h) => {
+          const g = ctx.createLinearGradient(0, 0, w, h);
+          g.addColorStop(0, "#120c2b");
+          g.addColorStop(0.5, "#6b1854");
+          g.addColorStop(1, "#0f3460");
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, w, h);
+
+          const orb1 = ctx.createRadialGradient(w * 0.25, h * 0.22, 20, w * 0.25, h * 0.22, 340);
+          orb1.addColorStop(0, "rgba(255, 42, 85, 0.72)");
+          orb1.addColorStop(1, "rgba(255, 42, 85, 0)");
+          ctx.fillStyle = orb1;
+          ctx.fillRect(0, 0, w, h);
+
+          const orb2 = ctx.createRadialGradient(w * 0.76, h * 0.68, 20, w * 0.76, h * 0.68, 360);
+          orb2.addColorStop(0, "rgba(245, 158, 11, 0.55)");
+          orb2.addColorStop(1, "rgba(245, 158, 11, 0)");
+          ctx.fillStyle = orb2;
+          ctx.fillRect(0, 0, w, h);
+
+          ctx.strokeStyle = "rgba(255,255,255,0.22)";
+          ctx.lineWidth = 3;
+          ctx.strokeRect(36, 36, w - 72, h - 72);
+
+          const regions = [
+            { box: [90, 90, 210, 910], label: "深夜の街並み・東京ネオン", size: 46 },
+            { box: [280, 110, 410, 860], label: "特別展示：光とガラスの記憶", size: 36 },
+            { box: [560, 140, 710, 880], label: "2026年11月29日 開幕\n入場無料・夜間開館あり", size: 30 },
+            { box: [800, 180, 910, 840], label: "会場：渋谷デザインギャラリー", size: 32 },
+          ];
+          for (const r of regions) {
+            const rect = drawBox(ctx, r.box, w, h, "rgba(10, 12, 22, 0.45)", "rgba(255,255,255,0.26)");
+            ctx.fillStyle = "#f8fafc";
+            ctx.font = `700 ${r.size}px -apple-system, "PingFang TC", sans-serif`;
+            const lines = r.label.split("\n");
+            lines.forEach((line, i) => {
+              ctx.fillText(line, rect.x + 28, rect.y + 58 + i * (r.size + 14));
+            });
+          }
+        }),
+        result: {
+          hasText: true,
+          translation: "Tokyo Night Poster",
+          regions: [
+            {
+              box_2d: [90, 90, 210, 910],
+              source: "深夜の街並み・東京ネオン",
+              translation: "深夜街景・東京霓虹特輯",
+            },
+            {
+              box_2d: [280, 110, 410, 860],
+              source: "特別展示：光とガラスの記憶",
+              translation: "特別展覽：光影與玻璃的記憶",
+            },
+            {
+              box_2d: [560, 140, 710, 880],
+              source: "2026年11月29日 開幕\n入場無料・夜間開館あり",
+              translation: "2026 年 11 月 29 日開幕\n免費入場・提供夜間開放時段",
+            },
+            {
+              box_2d: [800, 180, 910, 840],
+              source: "会場：渋谷デザインギャラリー",
+              translation: "地點：澀谷設計美術館",
+            },
+          ],
+        },
+      },
+      manga: {
+        title: "Bright Manga Panel",
+        badge: "5 regions",
+        description: "亮色漫畫對話框，測試高光底圖的 Pin 與玻璃可讀性。",
+        src: makeCanvasImage(960, 1240, (ctx, w, h) => {
+          ctx.fillStyle = "#faf7f0";
+          ctx.fillRect(0, 0, w, h);
+
+          ctx.fillStyle = "#f1ece1";
+          ctx.fillRect(36, 36, w - 72, 540);
+          ctx.fillRect(36, 608, w - 72, 596);
+          ctx.strokeStyle = "#18181b";
+          ctx.lineWidth = 5;
+          ctx.strokeRect(36, 36, w - 72, 540);
+          ctx.strokeRect(36, 608, w - 72, 596);
+
+          const bubbles = [
+            { box: [70, 80, 230, 470], text: "ちょっと待って！\nそれは本当なの？" },
+            { box: [90, 560, 260, 910], text: "間違いないよ。\nデータが残ってる。" },
+            { box: [340, 240, 510, 820], text: "じゃあ今すぐ\n確認しに行こう！" },
+            { box: [650, 90, 820, 520], text: "屋上の扉は\nまだ開いているはず。" },
+            { box: [870, 440, 1080, 900], text: "急いで、時間が\nあまり残っていない！" },
+          ];
+          for (const b of bubbles) {
+            const rect = drawBox(ctx, b.box, w, h, "#ffffff", "#18181b");
+            ctx.fillStyle = "#18181b";
+            ctx.font = '700 32px -apple-system, "PingFang TC", sans-serif';
+            b.text.split("\n").forEach((line, i) => {
+              ctx.fillText(line, rect.x + 24, rect.y + 60 + i * 44);
+            });
+          }
+        }),
+        result: {
+          hasText: true,
+          translation: "Bright Manga Panel",
+          regions: [
+            { box_2d: [70, 80, 230, 470], source: "ちょっと待って！それは本当なの？", translation: "等一下！你說的是真的嗎？" },
+            { box_2d: [90, 560, 260, 910], source: "間違いないよ。データが残ってる。", translation: "絕對沒錯。資料都還留著呢。" },
+            { box_2d: [340, 240, 510, 820], source: "じゃあ今すぐ確認しに行こう！", translation: "那我們現在就趕快過去確認吧！" },
+            { box_2d: [650, 90, 820, 520], source: "屋上の扉はまだ開いているはず。", translation: "頂樓的門現在應該還開著才對。" },
+            { box_2d: [870, 440, 960, 900], source: "急いで、時間があまり残っていない！", translation: "快一點，我們剩下的時間不多了！" },
+          ],
+        },
+      },
+      single: {
+        title: "Single-Region Card",
+        badge: "1 region",
+        description: "單一區塊且無原文，測試精簡單卡模式與隱藏 Header。",
+        src: makeCanvasImage(1120, 760, (ctx, w, h) => {
+          const g = ctx.createLinearGradient(0, 0, w, h);
+          g.addColorStop(0, "#0f172a");
+          g.addColorStop(0.55, "#1d4ed8");
+          g.addColorStop(1, "#06b6d4");
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, w, h);
+          const rect = drawBox(ctx, [260, 120, 740, 880], w, h, "rgba(255,255,255,0.12)", "rgba(255,255,255,0.34)");
+          ctx.fillStyle = "#ffffff";
+          ctx.font = '700 44px -apple-system, "PingFang TC", sans-serif';
+          ctx.fillText("Frosted Glass Architecture", rect.x + 36, rect.y + 92);
+          ctx.font = '500 28px -apple-system, "PingFang TC", sans-serif';
+          ctx.fillStyle = "rgba(255,255,255,0.86)";
+          ctx.fillText("Single-region card hides navigation controls automatically.", rect.x + 36, rect.y + 158);
+        }),
+        result: {
+          hasText: true,
+          translation: "Single region",
+          regions: [
+            {
+              box_2d: [260, 120, 740, 880],
+              translation: "單一區塊毛玻璃卡片：當只有一個翻譯區域且沒有原文時，上排導覽控制列會自動隱藏，保留最純粹的檢視空間。",
+            },
+          ],
+        },
+      },
+      dense: {
+        title: "Dense Infographic",
+        badge: "6 regions",
+        description: "密集圖表與多行譯文，測試標籤防重疊與展開列表捲動。",
+        src: makeCanvasImage(1080, 1200, (ctx, w, h) => {
+          const g = ctx.createLinearGradient(0, 0, w, h);
+          g.addColorStop(0, "#091521");
+          g.addColorStop(1, "#1e293b");
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, w, h);
+          const blocks = [
+            { box: [70, 90, 190, 910], label: "System Architecture Overview", color: "rgba(56,189,248,0.22)" },
+            { box: [230, 90, 410, 480], label: "1. Capture Frame", color: "rgba(245,158,11,0.22)" },
+            { box: [245, 520, 425, 910], label: "2. OCR Layout Analysis", color: "rgba(245,158,11,0.22)" },
+            { box: [470, 90, 660, 500], label: "3. Contextual Translation", color: "rgba(16,185,129,0.22)" },
+            { box: [485, 515, 675, 910], label: "4. Region Merging", color: "rgba(16,185,129,0.22)" },
+            { box: [720, 90, 910, 910], label: "5. Interactive Glass Spotlight Viewer", color: "rgba(244,63,94,0.22)" },
+          ];
+          for (const item of blocks) {
+            const rect = drawBox(ctx, item.box, w, h, item.color, "rgba(255,255,255,0.28)");
+            ctx.fillStyle = "#f8fafc";
+            ctx.font = '700 28px -apple-system, sans-serif';
+            ctx.fillText(item.label, rect.x + 22, rect.y + 56);
+          }
+        }),
+        result: {
+          hasText: true,
+          translation: "Dense Infographic",
+          regions: [
+            { box_2d: [70, 90, 190, 910], source: "System Architecture Overview", translation: "系統架構總覽：從擷取到互動式毛玻璃檢視" },
+            { box_2d: [230, 90, 410, 480], source: "1. Capture Frame", translation: "第一步：正規化圖片尺寸與編碼格式" },
+            { box_2d: [245, 520, 425, 910], source: "2. OCR Layout Analysis", translation: "第二步：透過雲端 OCR 或多模態模型偵測文字區塊" },
+            { box_2d: [470, 90, 660, 500], source: "3. Contextual Translation", translation: "第三步：結合整張圖片語境產生自然流暢的譯文" },
+            { box_2d: [485, 515, 675, 910], source: "4. Region Merging", translation: "第四步：將相近段落合併為易於閱讀的資訊區塊" },
+            { box_2d: [720, 90, 910, 910], source: "5. Interactive Glass Spotlight Viewer", translation: "第五步：在全螢幕毛玻璃介面中縮放圖片、點擊標籤並複製譯文，支援觸控雙指與桌面鍵盤操作。" },
+          ],
+        },
+      },
+    };
+
+    const scenesGrid = document.querySelector("#scenes-grid");
+    const sceneImages = new Map();
+    for (const [key, scene] of Object.entries(SCENES)) {
+      const card = document.createElement("div");
+      card.className = "scene-card";
+      const img = document.createElement("img");
+      img.src = scene.src;
+      img.alt = scene.title;
+      const meta = document.createElement("div");
+      meta.className = "scene-meta";
+      meta.innerHTML = `<strong>${scene.title}</strong><span>${scene.badge}</span>`;
+      const desc = document.createElement("p");
+      desc.textContent = scene.description;
+      card.append(img, meta, desc);
+      scenesGrid.append(card);
+      await img.decode();
+      sceneImages.set(key, img);
+      img.addEventListener("click", () => openScene(key));
+    }
+
+    // Overlay Button States Gallery
+    const statesGallery = document.querySelector("#states-gallery");
+    const buttonStates = [
+      { label: "gesture (55%)", state: "gesture", progress: 0.55, action: "translate", ready: false },
+      { label: "gesture (ready)", state: "gesture", progress: 1, action: "translate", ready: true },
+      { label: "loading", state: "loading", progress: 0, action: "translate", ready: false },
+      { label: "done", state: "done", progress: 0, action: "translate", ready: false },
+      { label: "error", state: "error", progress: 0, action: "translate", ready: false },
+    ];
+    for (const item of buttonStates) {
+      const card = document.createElement("div");
+      card.className = "state-card";
+      const img = document.createElement("img");
+      img.src = SCENES.poster.src;
+      img.alt = item.label;
+      const label = document.createElement("div");
+      label.className = "state-label";
+      label.textContent = item.label;
+      card.append(img, label);
+      statesGallery.append(card);
+      await img.decode();
+      ui.ensureImageOverlay(img);
+      ui.setImageButtonState(img, item.state, item.progress, item.action, item.ready);
+      ui.syncImageOverlay(img);
+    }
+
+    function openScene(key) {
+      const scene = SCENES[key] || SCENES.poster;
+      const img = sceneImages.get(key) || sceneImages.get("poster");
+      const dialog = ui.openImageViewer(img, structuredClone(scene.result));
+      if (!dialog) return;
+      if (params.get("source") === "1") {
+        dialog.querySelector('[data-action="toggle-source"]')?.click();
+      }
+      if (params.get("expanded") === "1") {
+        dialog.querySelector('[data-action="toggle-expand"]')?.click();
+      }
+      document.querySelectorAll("[data-open-scene]").forEach((btn) => {
+        btn.dataset.active = String(btn.dataset.openScene === key);
+      });
+    }
+
+    document.querySelectorAll("[data-open-scene]").forEach((btn) => {
+      btn.addEventListener("click", () => openScene(btn.dataset.openScene));
+    });
+    document.querySelector('[data-tool="settings"]').addEventListener("click", () => ui.configureSettings());
+    document.querySelector('[data-tool="ocr"]').addEventListener("click", () => ui.configureOcrSettings());
+    document.querySelector('[data-tool="error"]').addEventListener("click", () => {
+      ui.showErrorDialog(new Error("Preview error: Request timed out while contacting translation provider (HTTP 504)."));
+    });
+    document.querySelector('[data-tool="toast"]').addEventListener("click", () => {
+      ui.toast("Copied translation to clipboard");
+    });
+
+    const applyTheme = (theme) => {
+      document.documentElement.dataset.backdrop = theme;
+      document.querySelectorAll("[data-theme]").forEach((btn) => {
+        btn.dataset.active = String(btn.dataset.theme === theme);
+      });
+    };
+    document.querySelectorAll("[data-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => applyTheme(btn.dataset.theme));
+    });
+
+    if (params.get("theme")) applyTheme(params.get("theme"));
+    const initialScene = params.get("scene") || "poster";
+    if (params.get("open") !== "0") {
+      openScene(initialScene);
+    }
+  </script>
+</body>
+</html>
