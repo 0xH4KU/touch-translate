@@ -200,16 +200,24 @@
     return svg;
   }
 
+  function syncStatusPillVisibility(view = subtitleView) {
+    if (!view || !view.status) return;
+    const isError = view.status.dataset.error === "true";
+    const hasText = Boolean(view.status.textContent);
+    if (view.retry) view.retry.hidden = !isError;
+    const showPill = isError || (hasText && view.captions?.hidden === true);
+    if (view.statusPill) view.statusPill.hidden = !showPill;
+    if (view.host?.dataset) {
+      view.host.dataset.idle = String(Boolean(view.controls?.hidden) && !showPill);
+    }
+  }
+
   function setSubtitleStatus(text, error = false) {
     if (!subtitleView) return;
     clearTimeout(subtitleView.errorTimer);
     subtitleView.status.textContent = text;
     subtitleView.status.dataset.error = String(error);
-    subtitleView.retry.hidden = !error;
-    subtitleView.skipBtn.hidden = Boolean(error || !subtitleSession?.pausedForTranslation);
-    const hasPill = Boolean(text || !subtitleView.retry.hidden || !subtitleView.skipBtn.hidden);
-    subtitleView.statusPill.hidden = !hasPill;
-    subtitleView.host.dataset.idle = String(Boolean(subtitleView.controls?.hidden) && !text);
+    syncStatusPillVisibility(subtitleView);
     if (error && text) {
       subtitleView.errorTimer = setTimeout(() => {
         if (subtitleView?.status.dataset.error === "true") setSubtitleStatus("");
@@ -298,7 +306,7 @@
       }
     }
     schedulePreferencesHide(view);
-    view.host.dataset.idle = String(!open && !view.status.textContent);
+    syncStatusPillVisibility(view);
   }
 
   function renderSubtitles(session = subtitleSession) {
@@ -306,7 +314,48 @@
     clearTimeout(session.renderTimer);
     const ad = session.player.classList.contains("ad-showing") || session.player.classList.contains("ad-interrupting");
     const nowMs = session.video.currentTime * 1000;
-    const cue = ad ? null : subtitleAtTime(session.cues, nowMs);
+    const liveCue = ad ? null : subtitleAtTime(session.cues, nowMs);
+
+    let cue = liveCue;
+    let lockedToDisplayed = false;
+    const prevDisplayed = session.displayedCue;
+    if (ad) {
+      session.displayedCue = null;
+    } else if (
+      prevDisplayed?.hasTranslation &&
+      nowMs >= prevDisplayed.start &&
+      nowMs < prevDisplayed.end
+    ) {
+      const sameIdentity = Boolean(
+        liveCue &&
+          liveCue.start === prevDisplayed.start &&
+          liveCue.end === prevDisplayed.end &&
+          liveCue.text === prevDisplayed.text,
+      );
+      if (!sameIdentity) {
+        cue = prevDisplayed;
+        lockedToDisplayed = true;
+      } else {
+        session.displayedCue = {
+          start: liveCue.start,
+          end: liveCue.end,
+          text: liveCue.text,
+          translation: liveCue.translation || "",
+          hasTranslation: Boolean(liveCue.translation),
+        };
+      }
+    } else if (liveCue) {
+      session.displayedCue = {
+        start: liveCue.start,
+        end: liveCue.end,
+        text: liveCue.text,
+        translation: liveCue.translation || "",
+        hasTranslation: Boolean(liveCue.translation),
+      };
+    } else {
+      session.displayedCue = null;
+    }
+
     const hasTranslation = Boolean(cue?.translation);
     const translationOnly = Boolean(session.preferences.translationOnly);
     const isDuplicate =
@@ -315,18 +364,36 @@
       hasTranslation &&
       cue.translation.trim() === cue.text.trim();
     const isPending = Boolean(
-      cue && !hasTranslation && !cue.done && !session.nativeBilingual && !translationOnly,
+      cue && !hasTranslation && !cue.done && !session.nativeBilingual,
     );
+    const prevPending = subtitleView.translation.dataset.pending === "true";
+    const prevCueStart = session.lastRenderedCueStart;
+
     if (subtitleView.source.textContent !== (cue?.text || "")) subtitleView.source.textContent = cue?.text || "";
     if (subtitleView.translation.textContent !== (cue?.translation || "")) subtitleView.translation.textContent = cue?.translation || "";
-    if (isPending) subtitleView.translation.dataset.pending = "true";
-    else delete subtitleView.translation.dataset.pending;
+    if (isPending) {
+      subtitleView.translation.dataset.pending = "true";
+      delete subtitleView.translation.dataset.resolved;
+    } else {
+      delete subtitleView.translation.dataset.pending;
+      if (hasTranslation && prevPending && cue && prevCueStart === cue.start) {
+        subtitleView.translation.dataset.resolved = "true";
+      } else if (!cue || prevCueStart !== cue.start || !hasTranslation) {
+        delete subtitleView.translation.dataset.resolved;
+      }
+    }
+    session.lastRenderedCueStart = cue ? cue.start : null;
+
     subtitleView.translation.hidden = isDuplicate;
     subtitleView.source.hidden = translationOnly;
-    subtitleView.captions.hidden = !cue || (translationOnly && !hasTranslation);
+    subtitleView.captions.hidden = !cue || (translationOnly && !hasTranslation && !isPending);
     subtitleView.host.dataset.paused = String(Boolean(session.video.paused));
+    syncStatusPillVisibility(subtitleView);
+
     if (!ad && session.video.paused === false && !session.video.ended) {
-      const nextMs = nextSubtitleBoundaryMs(session.cues, nowMs);
+      const nextMs = lockedToDisplayed
+        ? prevDisplayed.end
+        : nextSubtitleBoundaryMs(session.cues, nowMs);
       if (nextMs !== null) {
         const rate = Math.max(0.25, Number(session.video.playbackRate) || 1);
         const delay = Math.max(16, Math.min(1000, Math.ceil((nextMs - nowMs) / rate)));
@@ -652,16 +719,6 @@
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     status.className = `${SCRIPT_PREFIX}__status`;
-    const skipBtn = document.createElement("button");
-    skipBtn.type = "button";
-    skipBtn.className = `${SCRIPT_PREFIX}__status-btn`;
-    skipBtn.textContent = "Skip";
-    skipBtn.title = "Play immediately";
-    skipBtn.hidden = true;
-    skipBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      skipBufferingHold();
-    });
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = `${SCRIPT_PREFIX}__status-btn`;
@@ -671,7 +728,7 @@
       event.stopPropagation();
       retryYoutubeSubtitles();
     });
-    statusPill.append(statusDot, status, skipBtn, retry);
+    statusPill.append(statusDot, status, retry);
 
     const captions = document.createElement("div");
     captions.className = `${SCRIPT_PREFIX}__captions`;
@@ -737,12 +794,42 @@
     for (const type of ["play", "pause", "ended"]) {
       video.addEventListener(type, noteActivity);
     }
-    const positionObserver = new MutationObserver((records) => {
-      const changes = records.filter((record) => !isSuiteUi(record.target));
-      if (!changes.length) return;
+    let mutationCheckFrame = 0;
+    let pendingMutationChildOrPlayer = false;
+    const pendingMutationTargets = new Set();
+    const flushMutationCheck = () => {
+      mutationCheckFrame = 0;
+      const childOrPlayer = pendingMutationChildOrPlayer;
+      const targets = [...pendingMutationTargets];
+      pendingMutationChildOrPlayer = false;
+      pendingMutationTargets.clear();
+      if (childOrPlayer) {
+        schedulePosition();
+        return;
+      }
+      if (!targets.length) return;
       const bars = [...player.querySelectorAll(YOUTUBE_BOTTOM_CONTROLS_SELECTOR)];
-      if (changes.some((record) => record.type === "childList" || record.target === player ||
-        bars.some((bar) => record.target.contains(bar)))) schedulePosition();
+      if (
+        targets.some((target) =>
+          bars.some((bar) => target === bar || target.contains?.(bar)),
+        )
+      ) {
+        schedulePosition();
+      }
+    };
+    const positionObserver = new MutationObserver((records) => {
+      let relevant = false;
+      for (const record of records) {
+        if (isSuiteUi(record.target)) continue;
+        relevant = true;
+        if (record.type === "childList" || record.target === player) {
+          pendingMutationChildOrPlayer = true;
+        } else if (record.target) {
+          pendingMutationTargets.add(record.target);
+        }
+      }
+      if (!relevant || mutationCheckFrame) return;
+      mutationCheckFrame = requestAnimationFrame(flushMutationCheck);
     });
     positionObserver.observe(player, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
     const sizeObserver = new ResizeObserver(schedulePosition);
@@ -754,7 +841,7 @@
     if (getComputedStyle(player).position === "static") player.style.position = "relative";
     subtitleView = {
       host, toolbar, player, video, mode, trigger, toggle, controls,
-      statusPill, status, skipBtn, retry, subtitleLayer, captions, source, translation,
+      statusPill, status, retry, subtitleLayer, captions, source, translation,
       preferences, position, activeTab: "subtitles",
       syncModeButtons,
       syncApiForm: mountApiFormBody,
@@ -763,6 +850,9 @@
         clearTimeout(subtitleView.controlsTimer);
         clearTimeout(subtitleView.errorTimer);
         cancelAnimationFrame(positionFrame);
+        cancelAnimationFrame(mutationCheckFrame);
+        mutationCheckFrame = 0;
+        pendingMutationTargets.clear();
         positionObserver.disconnect();
         sizeObserver.disconnect();
         window.removeEventListener("resize", schedulePosition);

@@ -99,7 +99,7 @@ transport.options.onload({ status: 429, responseText: '{"error":{"message":"You 
 await assert.rejects(quotaReq.promise, /quota/i);
 
 // Cache eviction respects per-suite limits.
-for (const [suite, key, limit] of [[api, "cache-v1", 500], [imageApi, "image-cache-v1", 150], [youtubeApi, "youtube-cache-v1", 400]]) {
+for (const [suite, key, limit] of [[api, "cache-v1", 500], [imageApi, "image-cache-v1", 150], [youtubeApi, "youtube-cache-v1", 2000]]) {
   delete storage[key];
   suite.saveCache({ oldest: { at: 1, translation: "old" } });
   suite.saveCache(Object.fromEntries(Array.from({ length: limit }, (_, index) => [`entry-${index}`, { at: index + 10, translation: "cached" }])));

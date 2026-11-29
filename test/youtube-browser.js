@@ -14,6 +14,9 @@ export async function runYoutubeBrowserChecks(source) {
   const player = document.querySelector("#movie_player");
   const video = player.querySelector("video");
   const cc = player.querySelector(".ytp-subtitles-button");
+  let pauseCalls = 0;
+  const nativePause = video.pause.bind(video);
+  video.pause = () => { pauseCalls++; return nativePause(); };
   let selected = null;
   const tracks = [
     { baseUrl: `https://www.youtube.com/api/timedtext?v=${videoId}&lang=en&kind=asr`, languageCode: "en", kind: "asr", vssId: "a.en", name: { simpleText: "English (auto)" } },
@@ -49,7 +52,10 @@ export async function runYoutubeBrowserChecks(source) {
   const settings = { apiFormat: "chat-completions", baseURL: "https://api.example.invalid/v1", model: "fixture-model", apiKey: "fixture-private-secret", targetLanguage: "zh-TW", thinkingLevel: "low" };
   const store = { "settings-v1": { ...settings } };
   const requests = [], menus = [];
-  source = source.replace("  // Test interface", "  globalThis.youtubeBrowser = { startYoutubeSubtitles, stopYoutubeSubtitles, refreshYoutubePlayer, checkSubtitleTrack, renderSubtitles, captionBridgeRequest, setSubtitleStatus, youtubeRouteInfo, getSession: () => subtitleSession, getView: () => subtitleView };\n  // Test interface");
+  source = source.replace(
+    "  // Test interface",
+    "  globalThis.youtubeBrowser = { startYoutubeSubtitles, stopYoutubeSubtitles, refreshYoutubePlayer, checkSubtitleTrack, renderSubtitles, captionBridgeRequest, setSubtitleStatus, youtubeRouteInfo, clearSessionCaches, resegmentYoutubeSubtitles, spliceSegmentedCues, pumpSubtitleQueue, getSession: () => subtitleSession, getView: () => subtitleView };\n  // Test interface",
+  );
   new Function("GM_getValue", "GM_setValue", "GM_deleteValue", "GM_registerMenuCommand", "GM_setClipboard", "GM_xmlhttpRequest", "GM_info", "GM_addElement", source)(
     (key, fallback) => structuredClone(store[key] ?? fallback),
     (key, value) => { store[key] = structuredClone(value); },
@@ -65,19 +71,24 @@ export async function runYoutubeBrowserChecks(source) {
     const body = JSON.parse(request.options.data);
     const sys = body.messages[0].content;
     if (sys.includes("segmentation expert")) {
-      const marker = body.messages[1].content.indexOf(":\n");
-      const jsonStr = marker >= 0 ? body.messages[1].content.slice(marker + 2).trim() : body.messages[1].content.trim();
-      const frags = JSON.parse(jsonStr);
-      const vtt = `WEBVTT\n\n${frags.map((c) => `${c.s} --> ${c.e}\n${c.t}`).join("\n\n")}`;
-      request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
-        content: vtt,
-      } }] }) });
-      return;
-    }
-    if (sys.includes("Summarize the following video transcript")) {
-      request.options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ finish_reason: "stop", message: {
-        content: JSON.stringify({ summary: "Fixture summary about captions." }),
-      } }] }) });
+      assert(body.reasoning_effort === "minimal", "AI segmentation must enforce minimal reasoning_effort");
+      assert(body.response_format?.json_schema?.name === "youtube_segmentation_cues", "AI segmentation must use youtube_segmentation_cues schema");
+      const content = body.messages[1].content;
+      const fragMarker = content.indexOf("FRAGMENTS ");
+      const fragSection = fragMarker >= 0 ? content.slice(fragMarker) : content;
+      const afterMarker = fragSection.indexOf("\n\nAFTER ");
+      const block = afterMarker >= 0 ? fragSection.slice(0, afterMarker) : fragSection;
+      const cues = [];
+      for (const line of block.split("\n")) {
+        const match = /^(\d+):\s*(?:\[SPK\]\s*)?(.*)$/.exec(line.trim());
+        if (match) cues.push({ s: Number(match[1]), e: Number(match[1]), t: match[2].trim() });
+      }
+      request.options.onload({
+        status: 200,
+        responseText: JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ cues }) } }],
+        }),
+      });
       return;
     }
     const input = JSON.parse(body.messages[1].content);
@@ -87,25 +98,27 @@ export async function runYoutubeBrowserChecks(source) {
   };
   const finishPrefetch = async (translation) => {
     let completed = 0;
-    while (api.getSession()?.running) {
+    while (api.getSession()?.running || requests.some((entry) => !entry.answered && !entry.aborted)) {
       const request = requests.find((entry) => !entry.answered && !entry.aborted);
       if (request) { request.answered = true; reply(request, translation); completed++; }
       await new Promise((resolve) => setTimeout(resolve, 10));
-      if (completed > 20) throw new Error("The fixture prefetched beyond its window");
+      if (completed > 25) throw new Error("The fixture prefetched beyond its window");
     }
   };
 
-  await check("Complete userscript docks next to CC and auto-starts by default", async () => {
+  await check("Complete userscript docks next to CC and auto-starts by default without pausing", async () => {
     assert(menus.length === 6, "All six menu commands must initialize");
     const view = api.getView();
     assert(!!view, "The controls must mount on the player");
+    assert(!("skipBtn" in view), "Skip buffering hold button must be removed");
+    assert(view.statusPill.querySelectorAll("button").length === 1, "Status pill must contain only the Retry button");
     assert(view.trigger.previousElementSibling === cc, "The single trigger button must dock right next to YouTube's CC button");
     assert(view.trigger.getBoundingClientRect().height >= 44, "Trigger button must retain a 44px touch target");
     assert(view.controls.hidden, "Detailed preferences must start closed behind the single trigger button");
     assert(!("smartContext" in view.preferences), "AI smart context must be removed from YouTube preferences");
     assert(view.preferences.backdropOpacity === 0.42, "Backdrop opacity must default to 0.42");
     view.trigger.click();
-    assert(!view.controls.hidden && view.controls.querySelector('[data-mode-btn="bilingual"]').getBoundingClientRect().height >= 30, "Clicking the trigger button must open detailed preferences");
+    assert(!view.controls.hidden && view.controls.querySelector('[data-mode-btn="bilingual"]').offsetHeight >= 30, "Clicking the trigger button must open detailed preferences");
     view.trigger.click();
     assert(view.controls.hidden, "Clicking the trigger button again must close detailed preferences");
     view.trigger.click();
@@ -126,11 +139,13 @@ export async function runYoutubeBrowserChecks(source) {
     assert(!window.GM_xmlhttpRequest && !JSON.stringify(window.__touchYoutubeCaptionBridge).includes(settings.apiKey), "The page bridge must not receive privileged APIs or the translation key");
     await until(() => requests.length > 0);
     assert(view.trigger.dataset.active === "true", "Default auto-start must mark the trigger active");
+    assert(pauseCalls === 0, "Auto-start must never auto-pause playback");
     api.stopYoutubeSubtitles();
     await new Promise((resolve) => setTimeout(resolve, 20));
     requests.length = 0;
     captionLoads = 0;
     firstCaptionFailure = true;
+    pauseCalls = 0;
   });
 
   await check("Page bridge restricts caption requests and restores only its own CC change", async () => {
@@ -157,18 +172,30 @@ export async function runYoutubeBrowserChecks(source) {
     catch (error) { assert(error.name === "AbortError", "Cancellation must settle the bridge immediately"); }
   });
 
-  await check("Bridge loads captions, segments and translates nearby cues, and renders plain text safely", async () => {
+  await check("Zero-pause start renders baseline immediately, hides calm status pill, and renders plain text safely", async () => {
+    pauseCalls = 0;
     await api.startYoutubeSubtitles();
     await until(() => requests.length > 0);
+    const view = api.getView();
+    assert(pauseCalls === 0, "Starting subtitles must never pause the video");
     assert(captionLoads === 2 && cc.getAttribute("aria-pressed") === "true", "An expired caption token must recover by enabling CC and re-reading the player URL");
+    assert(!view.captions.hidden && view.source.textContent.includes("caption 0"), "Source baseline caption must render immediately before AI completes");
+    assert(view.statusPill.hidden, "Calm non-error status pill must hide whenever captions are visible");
     // Privacy: video title must never be sent
     assert(!requests[0].options.data.includes("Fixture Video Title"), "Video title must never be sent to the translation API");
     await finishPrefetch('<img src=x onerror="window.subtitleXss=true"> 譯文');
     api.renderSubtitles();
-    const view = api.getView();
+    assert(pauseCalls === 0, "Progressive upgrade must never pause playback");
     assert(view.source.textContent.includes("caption 0"), "The active source caption must render");
     assert(view.translation.textContent.includes("<img"), "API output must render as literal text");
     assert(!view.captions.querySelector("img") && !window.subtitleXss, "Caption text must never become HTML");
+    assert(view.statusPill.hidden, "Calm status pill must remain hidden while captions are displayed");
+    // Silence gap between translated cues (4.5s sits between 0..4s and 5..9s): status pill must NOT flash!
+    video.currentTime = 4.5;
+    api.renderSubtitles();
+    assert(view.captions.hidden && view.statusPill.hidden, "Status pill must stay hidden during silence gaps between translated cues");
+    video.currentTime = 1;
+    api.renderSubtitles();
     assert(getComputedStyle(document.querySelector(".ytp-caption-window-container")).visibility === "hidden", "Native page captions must be hidden while the overlay is active");
     assert(requests.length <= 8, "Only the current look-ahead window should be segmented/translated");
     assert(Object.keys(store["youtube-cache-v1"]).length > 0, "Successful batches must be cached");
@@ -264,7 +291,81 @@ export async function runYoutubeBrowserChecks(source) {
     await finishPrefetch();
   });
 
-  await check("Seeking aborts obsolete work and rejects a late result", async () => {
+  await check("Active-cue anti-flicker lock, translationOnly pending indicator, and clearSessionCaches / re-segment", async () => {
+    const view = api.getView();
+    const session = api.getSession();
+    video.currentTime = 1;
+    api.renderSubtitles();
+    const lockedSource = view.source.textContent;
+    const lockedTranslation = view.translation.textContent;
+    assert(lockedSource.includes("caption 0") && Boolean(lockedTranslation), "Translated cue 0 must be active before testing anti-flicker lock");
+
+    // Background AI recut changes window 0 cue boundaries mid-read: displayed translated cue must stay locked until end.
+    const savedCues = session.cues.map((c) => ({ ...c }));
+    api.spliceSegmentedCues(
+      session,
+      0,
+      24000,
+      [
+        { start: 0, end: 2000, text: "Recut first half." },
+        { start: 2000, end: 4000, text: "Recut second half." },
+        { start: 5000, end: 9000, text: "Recut caption 1 after lock." },
+      ],
+      0,
+    );
+    video.currentTime = 1.5;
+    api.renderSubtitles();
+    assert(view.source.textContent === lockedSource && view.translation.textContent === lockedTranslation, "Active-cue anti-flicker lock must hold displayed translated cue steady mid-read");
+
+    // Once playhead advances past displayedCue.end (4000ms), lock releases cleanly to the recut cue.
+    video.currentTime = 5.5;
+    api.renderSubtitles();
+    assert(view.source.textContent === "Recut caption 1 after lock.", "Anti-flicker lock must release cleanly after displayed cue ends");
+    session.cues = savedCues;
+    session.displayedCue = null;
+
+    // translationOnly pending indicator: untranslated cue stays visible with pending="true" and calm pill hidden.
+    const transOnlyBtn = view.controls.querySelector('[data-mode-btn="translationOnly"]');
+    const bilingualBtn = view.controls.querySelector('[data-mode-btn="bilingual"]');
+    transOnlyBtn.click();
+    const pendingCue = session.cues.find((c) => !c.done);
+    assert(Boolean(pendingCue), "Expected an untranslated cue further ahead in the fixture");
+    video.currentTime = (pendingCue.start + 500) / 1000;
+    api.setSubtitleStatus("Translating nearby captions…", false);
+    api.renderSubtitles();
+    assert(view.source.hidden, "translationOnly must hide source line");
+    assert(!view.captions.hidden, "translationOnly must keep captions visible while pending");
+    assert(view.translation.dataset.pending === "true", "translationOnly must expose pending indicator while awaiting translation");
+    assert(view.statusPill.hidden, "Calm status pill must remain hidden while pending caption box is visible");
+    bilingualBtn.click();
+    video.currentTime = 1;
+    session.displayedCue = null;
+    api.renderSubtitles();
+
+    // Clear cache menu clears both GM cache, session.cacheSnapshot, and SEGMENTATION_MEM_CACHE, so re-segmenting fires fresh AI segmentation.
+    const clearCacheMenu = menus.find((m) => m.label.includes("Clear cache"));
+    assert(Boolean(clearCacheMenu), "Clear cache menu command must be registered");
+    assert(Object.keys(session.cacheSnapshot || {}).length > 0, "Session memory cache snapshot must be populated");
+    const reqCountBeforeHit = requests.length;
+    api.resegmentYoutubeSubtitles();
+    await finishPrefetch();
+    assert(requests.length === reqCountBeforeHit, "Re-segmenting before clearing cache must reuse SEGMENTATION_MEM_CACHE & cacheSnapshot");
+
+    clearCacheMenu.handler();
+    assert(!store["youtube-cache-v1"], "Clear cache menu must delete persistent cache");
+    assert(Object.keys(session.cacheSnapshot || {}).length === 0, "Clear cache menu must clear session.cacheSnapshot");
+    const reqCountAfterClear = requests.length;
+    api.resegmentYoutubeSubtitles();
+    await until(() => requests.length > reqCountAfterClear);
+    const firstAfterClear = JSON.parse(requests[reqCountAfterClear].options.data);
+    assert(firstAfterClear.messages[0].content.includes("segmentation expert"), "Clearing caches must evict SEGMENTATION_MEM_CACHE so re-segment calls AI segmentation");
+    await finishPrefetch("重切後譯文");
+    api.renderSubtitles();
+    assert(view.translation.textContent.includes("重切後譯文"), "Re-segmented captions must render fresh translations cleanly");
+  });
+
+  await check("Seeking aborts obsolete work and rejects a late result without pausing", async () => {
+    pauseCalls = 0;
     video.currentTime = 100;
     video.dispatchEvent(new Event("seeking"));
     await until(() => requests.some((entry) => !entry.answered && !entry.aborted));
@@ -278,6 +379,7 @@ export async function runYoutubeBrowserChecks(source) {
     await new Promise((resolve) => setTimeout(resolve, 260));
     assert(!api.getView().translation.textContent.includes("obsolete"), "A late reply must not replace current captions");
     await finishPrefetch();
+    assert(pauseCalls === 0, "Seeking must never auto-pause playback");
     assert(Object.keys(store["youtube-cache-v1"]).length >= size, "Active seek window must settle cleanly");
   });
 

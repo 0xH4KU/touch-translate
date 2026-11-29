@@ -56,12 +56,15 @@
       .${SCRIPT_PREFIX}__captions > div:empty:not([data-pending=true]) { display:none !important; }
       .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__translation { color:#ffedab !important; font-weight:500 !important; letter-spacing:0.01em !important; font-size:1em !important; min-height:1.35em !important; text-shadow:0 1px 3px rgba(0,0,0,0.94), 0 0 2px rgba(0,0,0,0.85) !important; }
       .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__translation[data-pending=true]::after { content:"…" !important; opacity:0.55 !important; }
+      .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__translation[data-resolved=true] { animation:${SCRIPT_PREFIX}-fade-in 160ms ease-out !important; }
+      @keyframes ${SCRIPT_PREFIX}-fade-in { from { opacity:0.55; } to { opacity:1; } }
       .${SCRIPT_PREFIX}__active .ytp-caption-window-container,
       .${SCRIPT_PREFIX}__active .ytm-caption-window-container,
       .${SCRIPT_PREFIX}__active .captions-text { visibility:hidden !important; }
       @media (prefers-reduced-motion: reduce) {
         .${SCRIPT_PREFIX}__preferences { animation:none !important; }
         .${SCRIPT_PREFIX}__captions { transition:none !important; }
+        .${SCRIPT_PREFIX}__captions > .${SCRIPT_PREFIX}__translation[data-resolved=true] { animation:none !important; }
       }
       @media (prefers-reduced-transparency: reduce) {
         .${SCRIPT_PREFIX}__trigger:not([data-docked=control]),

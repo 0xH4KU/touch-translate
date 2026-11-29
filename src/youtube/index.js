@@ -2,19 +2,21 @@
   if (globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__) {
     Object.assign(globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__, {
       parseYoutubeCaptions, parseYoutubeCaptionTrack, detectYoutubeCaptionFormat,
-      parseScrollingAsrEvents, optimizeSubtitles, buildYoutubeCues,
+      parseScrollingAsrEvents, optimizeSubtitles, postProcessAiCues, buildYoutubeCues,
+      formatFragmentsForAi, hasTimingCoverageGap,
       reconcileSegmentedCues, requestAiSegmentation, segmentationCacheKey,
-      findNextSegmentationChunk, spliceSegmentedCues,
+      buildSegmentWindows, findNextSegmentationWindow, findNextSegmentationChunk,
+      spliceSegmentedCues, clearSessionCaches, isCueBlockedBySegmentation,
       requestSubtitleTranslation, parseSubtitleTranslations,
       subtitleCueCacheKey, mergeBilingualCaptions, joinCaptionText, normalizeCaptionText,
       youtubeRouteInfo, youtubeVideoId, selectYoutubeTrack, selectTargetYoutubeTrack,
       sameLanguage, youtubeCaptionUrl, youtubeTrackKey,
       captionBridgeRequest, youtubeCaptionBridge, installCaptionBridge,
       subtitleAtTime, nextSubtitleBoundaryMs, nextTranslationBatch,
-      pauseForTranslation, resumeIfPausedByUs, skipBufferingHold,
+      isPermanentProviderError,
       subtitleRetryDelay, cancelSubtitleRequest, pumpSubtitleQueue, loadYoutubeCaptions,
       loadSubtitlePreferences, startYoutubeSubtitles, stopYoutubeSubtitles,
-      retryYoutubeSubtitles, resegmentYoutubeSubtitles,
+      retryYoutubeSubtitles, resegmentYoutubeSubtitles, restartYoutubeSubtitles,
       checkSubtitleTrack, mountSubtitleView, renderSubtitles, refreshYoutubePlayer,
       setSubtitleStatus, setPreferencesOpen,
       cleanSettings, parseImportedSettings, endpointFor, loadCache, saveCache,
@@ -22,7 +24,9 @@
       setSession: (session) => {
         clearTimeout(subtitleSession?.retryTimer);
         clearTimeout(subtitleSession?.seekTimer);
-        clearTimeout(subtitleSession?.pauseWaitTimer);
+        clearTimeout(subtitleSession?.graceTimer);
+        clearTimeout(subtitleSession?.transientRetryTimer);
+        clearTimeout(subtitleSession?.renderTimer);
         subtitleSession = session;
       },
     });

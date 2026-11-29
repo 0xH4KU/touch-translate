@@ -597,6 +597,7 @@
     });
     GM_registerMenuCommand(`${SCRIPT_NAME}: Clear cache`, () => {
       GM_deleteValue(CACHE_KEY);
+      if (typeof clearSessionCaches === "function") clearSessionCaches();
       toast("Translation cache cleared");
     });
   }
