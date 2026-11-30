@@ -70,18 +70,20 @@ export async function runYoutubeBrowserChecks(source) {
   const reply = (request, translation = "測試字幕譯文") => {
     const body = JSON.parse(request.options.data);
     const sys = body.messages[0].content;
-    if (sys.includes("segmentation expert")) {
-      assert(body.reasoning_effort === "minimal", "AI segmentation must enforce minimal reasoning_effort");
-      assert(body.response_format?.json_schema?.name === "youtube_segmentation_cues", "AI segmentation must use youtube_segmentation_cues schema");
+    if (sys.includes("segmentation and")) {
+      assert(body.reasoning_effort === "low", "Single-stage AI segmentation must cap reasoning_effort at low");
+      assert(body.response_format?.json_schema?.name === "youtube_segment_and_translate", "Single-stage AI must use youtube_segment_and_translate schema");
       const content = body.messages[1].content;
-      const fragMarker = content.indexOf("FRAGMENTS ");
-      const fragSection = fragMarker >= 0 ? content.slice(fragMarker) : content;
+      const fragMarker = content.indexOf("TRANSCRIPT:\n");
+      const fragSection = fragMarker >= 0 ? content.slice(fragMarker + "TRANSCRIPT:\n".length) : content;
       const afterMarker = fragSection.indexOf("\n\nAFTER ");
       const block = afterMarker >= 0 ? fragSection.slice(0, afterMarker) : fragSection;
       const cues = [];
       for (const line of block.split("\n")) {
-        const match = /^(\d+):\s*(?:\[SPK\]\s*)?(.*)$/.exec(line.trim());
-        if (match) cues.push({ s: Number(match[1]), e: Number(match[1]), t: match[2].trim() });
+        const trimmed = line.trim();
+        if (!trimmed || /^\[PAUSE\b/.test(trimmed)) continue;
+        const src = trimmed.replace(/^\[SPK\]\s*/, "").trim();
+        if (src) cues.push({ src, tr: translation });
       }
       request.options.onload({
         status: 200,
@@ -116,6 +118,9 @@ export async function runYoutubeBrowserChecks(source) {
     assert(view.trigger.getBoundingClientRect().height >= 44, "Trigger button must retain a 44px touch target");
     assert(view.controls.hidden, "Detailed preferences must start closed behind the single trigger button");
     assert(!("smartContext" in view.preferences), "AI smart context must be removed from YouTube preferences");
+    assert(view.preferences.waitForNearby === true, "Wait for nearby captions must default to enabled");
+    const waitBox = [...view.host.querySelectorAll("label")].find((label) => label.textContent.includes("Wait for nearby captions"))?.querySelector("input");
+    assert(Boolean(waitBox) && waitBox.checked === true, "Preferences panel must expose the Wait for nearby captions toggle");
     assert(view.preferences.backdropOpacity === 0.42, "Backdrop opacity must default to 0.42");
     view.trigger.click();
     assert(!view.controls.hidden && view.controls.querySelector('[data-mode-btn="bilingual"]').offsetHeight >= 30, "Clicking the trigger button must open detailed preferences");
@@ -197,7 +202,7 @@ export async function runYoutubeBrowserChecks(source) {
     video.currentTime = 1;
     api.renderSubtitles();
     assert(getComputedStyle(document.querySelector(".ytp-caption-window-container")).visibility === "hidden", "Native page captions must be hidden while the overlay is active");
-    assert(requests.length <= 8, "Only the current look-ahead window should be segmented/translated");
+    assert(requests.length <= 12, "Only the current look-ahead window should be segmented/translated");
     assert(Object.keys(store["youtube-cache-v1"]).length > 0, "Successful batches must be cached");
     assert(!JSON.stringify(store["youtube-cache-v1"]).includes("A complete caption"), "Unnecessary raw text must not leak when avoidable");
   });
@@ -358,7 +363,7 @@ export async function runYoutubeBrowserChecks(source) {
     api.resegmentYoutubeSubtitles();
     await until(() => requests.length > reqCountAfterClear);
     const firstAfterClear = JSON.parse(requests[reqCountAfterClear].options.data);
-    assert(firstAfterClear.messages[0].content.includes("segmentation expert"), "Clearing caches must evict SEGMENTATION_MEM_CACHE so re-segment calls AI segmentation");
+    assert(firstAfterClear.messages[0].content.includes("segmentation and"), "Clearing caches must evict SEGMENTATION_MEM_CACHE so re-segment calls single-stage AI");
     await finishPrefetch("重切後譯文");
     api.renderSubtitles();
     assert(view.translation.textContent.includes("重切後譯文"), "Re-segmented captions must render fresh translations cleanly");

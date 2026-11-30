@@ -286,6 +286,114 @@ assert.deepEqual(
 );
 assert.equal(api.findNextSegmentationWindow(plainManualSession, 1200, 1), null);
 
+// 2b. scrolling-asr separates tight acoustic speechEnd from display end, revealing real breath pauses
+//     while coarse multi-sentence ASR fragments pre-split at internal hard terminal punctuation.
+const breathPauseTrack = api.parseYoutubeCaptionTrack(
+  json3([
+    {
+      tStartMs: 1000,
+      dDurationMs: 5000,
+      wWinId: 1,
+      segs: [
+        { utf8: "When", tOffsetMs: 0 },
+        { utf8: " Moses", tOffsetMs: 250 },
+        { utf8: " finally", tOffsetMs: 500 },
+        { utf8: " had", tOffsetMs: 750 },
+        { utf8: " died", tOffsetMs: 1000 },
+      ],
+    },
+    { tStartMs: 2850, dDurationMs: 100, wWinId: 1, aAppend: 1, segs: [{ utf8: "\n" }] },
+    {
+      tStartMs: 2900,
+      dDurationMs: 2000,
+      wWinId: 1,
+      segs: [
+        { utf8: "I", tOffsetMs: 0 },
+        { utf8: " thought", tOffsetMs: 250 },
+        { utf8: " so", tOffsetMs: 550 },
+      ],
+    },
+  ]),
+  true,
+  "en",
+);
+const diedFrag = breathPauseTrack.fragments.find((f) => f.text === "died");
+const iFrag = breathPauseTrack.fragments.find((f) => f.text === "I");
+assert.ok(diedFrag && iFrag);
+assert.equal(diedFrag.end, 2850, "Display end stays comfortable up to append/cap");
+assert.ok(
+  api.fragmentSpeechGap(diedFrag, iFrag) >= 480,
+  `Expected tight speechEnd to reveal >=480ms breath pause, got ${api.fragmentSpeechGap(diedFrag, iFrag)}ms`,
+);
+const breathOptimized = api.optimizeSubtitles(breathPauseTrack.fragments, "en");
+assert.equal(breathOptimized.length, 2, "Breath pause >=480ms after >=5 words must break into 2 cues");
+
+// Regression from live logs: slow multi-word line chunks (9-14 words over 4.5-5.5s) must NEVER fabricate fake [PAUSE] markers!
+const slowEssayTrack = api.parseYoutubeCaptionTrack(
+  json3([
+    {
+      tStartMs: 10000,
+      dDurationMs: 5415,
+      segs: [{ utf8: "All in an attempt to fix my moldy, over-stimulated brain. At first, I just" }],
+    },
+    {
+      tStartMs: 15415,
+      dDurationMs: 4520,
+      segs: [{ utf8: "wanted a break. The further I traveled into these" }],
+    },
+    {
+      tStartMs: 19935,
+      dDurationMs: 4200,
+      segs: [{ utf8: "lonely, isolated worlds, the more something became clear." }],
+    },
+  ]),
+  true,
+  "en",
+);
+const essayFormatted = api.formatFragmentsForAi(slowEssayTrack.fragments);
+assert.ok(
+  !/\[PAUSE\b/.test(essayFormatted),
+  `Slow multi-word continuous narration must NOT emit fake [PAUSE] markers, got:\n${essayFormatted}`,
+);
+const essayAligned = api.reconcileSegmentedCues(
+  JSON.stringify({
+    cues: [
+      { src: "All in an attempt to fix my moldy, over-stimulated brain.", tr: "這一切都是為了修復我那發霉、過度刺激的大腦。" },
+      { src: "At first, I just wanted a break.", tr: "起初，我只是想休息一下。" },
+      { src: "The further I traveled into these lonely, isolated worlds, the more something became clear.", tr: "隨著我越深入這些孤獨、與世隔絕的世界，有件事變得越來越清晰。" },
+    ],
+  }),
+  slowEssayTrack.fragments,
+  "en",
+  { requireTranslation: true },
+);
+assert.equal(essayAligned.length, 3);
+assert.equal(essayAligned[0].start, 10000);
+assert.equal(essayAligned[1].start, essayAligned[0].end);
+assert.equal(essayAligned[2].start, essayAligned[1].end);
+assert.equal(essayAligned[2].end, 24135);
+
+const coarseJaTrack = api.parseYoutubeCaptionTrack(
+  json3([
+    event(0, 3500, "前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル"),
+    event(3500, 200, "2"),
+    event(3700, 3500, "やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。"),
+  ]),
+  true,
+  "ja",
+);
+assert.equal(
+  coarseJaTrack.fragments.length,
+  6,
+  "Coarse multi-sentence ASR fragments must pre-split on internal hard terminal punctuation",
+);
+assert.equal(coarseJaTrack.fragments[0].text, "前回の発行よりなんなら余裕悪くね?");
+assert.equal(coarseJaTrack.fragments[1].text, "どう?");
+assert.equal(coarseJaTrack.fragments[2].text, "今回ちょっとイン価がレベル");
+assert.equal(coarseJaTrack.fragments[3].text, "2");
+assert.equal(coarseJaTrack.fragments[4].text, "やからね。");
+assert.equal(coarseJaTrack.fragments[5].text, "もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。");
+
 // 3. Baseline optimizeSubtitles & dedicated postProcessAiCues.
 const optimized = api.optimizeSubtitles(raw, "en");
 assert.deepEqual(plain(optimized), [
@@ -293,7 +401,8 @@ assert.deepEqual(plain(optimized), [
   { start: 7000, end: 8500, text: "Again." },
 ]);
 
-const rebalancedShortSentences = api.optimizeSubtitles(
+// optimizeSubtitles must NOT glue two independent complete sentences across hard terminal punctuation.
+const separateSentences = api.optimizeSubtitles(
   [
     { start: 1000, end: 2100, text: "Moses had died." },
     { start: 2100, end: 3800, text: "I thought the story was about him." },
@@ -301,10 +410,20 @@ const rebalancedShortSentences = api.optimizeSubtitles(
   ],
   "en",
 );
-assert.deepEqual(plain(rebalancedShortSentences), [
-  { start: 1000, end: 3800, text: "Moses had died. I thought the story was about him." },
+assert.deepEqual(plain(separateSentences), [
+  { start: 1000, end: 2100, text: "Moses had died." },
+  { start: 2100, end: 3800, text: "I thought the story was about him." },
   { start: 5500, end: 7000, text: "After the long pause." },
 ]);
+
+// optimizeSubtitles breaks naturally on clause starters (fixing dead >250 char guard) and avoids trailing hangers.
+const clauseWords = "Today we are going to talk about layouts because modern browsers render frames quickly when scrolling the page"
+  .split(" ")
+  .map((word, i) => ({ start: i * 250, end: (i + 1) * 250, text: word }));
+const clauseOptimized = api.optimizeSubtitles(clauseWords, "en");
+assert.ok(clauseOptimized.length >= 2);
+assert.ok(clauseOptimized[0].text.endsWith("layouts"), `Expected clause split before "because", got "${clauseOptimized[0].text}"`);
+assert.ok(clauseOptimized[1].text.startsWith("because"), `Expected second cue to start with "because", got "${clauseOptimized[1].text}"`);
 
 const hugeRun = Array.from({ length: 22 }, (_, i) => ({
   start: i * 1000,
@@ -315,18 +434,18 @@ const hugeOptimized = api.optimizeSubtitles(hugeRun, "en");
 assert.ok(hugeOptimized.length >= 2);
 assert.ok(hugeOptimized.every((c) => c.text.split(/\s+/).length <= 15));
 
-// postProcessAiCues: preserves Prompt Example 1 as 2 separate cues, respects 15-word cap, merges <1000ms flash cue,
-// and never crosses >1000ms silence or speakerChange.
+// postProcessAiCues: preserves Prompt Example 1 as 2 separate cues, respects 15-word cap, merges <1000ms flash cue
+// (including merging translations!), and never crosses >1000ms silence or speakerChange.
 const promptExample1 = api.postProcessAiCues(
   [
-    { start: 1000, end: 2200, text: ">> Moses had died." },
-    { start: 2200, end: 3600, text: "I thought so.\u200B" },
+    { start: 1000, end: 2200, text: ">> Moses had died.", translation: "摩西已經過世了。", done: true },
+    { start: 2200, end: 3600, text: "I thought so.\u200B", translation: "我還以為如此。", done: true },
   ],
   "en",
 );
 assert.deepEqual(plain(promptExample1), [
-  { start: 1000, end: 2200, text: "Moses had died." },
-  { start: 2200, end: 3600, text: "I thought so." },
+  { start: 1000, end: 2200, text: "Moses had died.", translation: "摩西已經過世了。", done: true, failed: false },
+  { start: 2200, end: 3600, text: "I thought so.", translation: "我還以為如此。", done: true, failed: false },
 ]);
 
 const fifteenWordCapCues = api.postProcessAiCues(
@@ -340,15 +459,15 @@ assert.equal(fifteenWordCapCues.length, 2);
 
 const jaBriefMerge = api.postProcessAiCues(
   [
-    { start: 0, end: 3200, text: "前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル" },
-    { start: 24881, end: 25081, text: "2" }, // 200ms flash cue after >21s pause
-    { start: 25081, end: 28000, text: "やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。" },
+    { start: 0, end: 3200, text: "前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル", translation: "第一句", done: true },
+    { start: 24881, end: 25081, text: "2", translation: "2", done: true }, // 200ms flash cue after >21s pause
+    { start: 25081, end: 28000, text: "やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。", translation: "級嘛，傷害可能很痛。", done: true },
   ],
   "ja",
 );
 assert.deepEqual(plain(jaBriefMerge), [
-  { start: 0, end: 3200, text: "前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル" },
-  { start: 24881, end: 28000, text: "2やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。" },
+  { start: 0, end: 3200, text: "前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル", translation: "第一句", done: true, failed: false },
+  { start: 24881, end: 28000, text: "2やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。", translation: "2級嘛，傷害可能很痛。", done: true, failed: false },
 ]);
 
 const protectedBriefCues = api.postProcessAiCues(
@@ -361,9 +480,9 @@ const protectedBriefCues = api.postProcessAiCues(
 );
 assert.equal(protectedBriefCues.length, 3);
 
-// 4. Hybrid deterministic index-range AI segmentation: payload schema, thinkingLevelOverride, fallbacks, & reconciliation.
+// 4. Single-stage AI segment-and-translate + character-stream monotonic alignment (word-level, coarse cross-fragment, & DP tolerance).
 const highThinkingSettings = { ...settings, thinkingLevel: "high" };
-const segHandle = api.requestAiSegmentation(
+const segHandle = api.requestAiSegmentAndTranslate(
   [
     { start: 1000, end: 1600, text: "hello", speakerChange: true },
     { start: 3200, end: 4000, text: "world" },
@@ -373,19 +492,29 @@ const segHandle = api.requestAiSegmentation(
   { contextBefore: [{ text: "Previous line." }], contextAfter: [{ text: "Following line." }] },
 );
 const segReqPayload = JSON.parse(transport.options.data);
-assert.equal(segReqPayload.reasoning_effort, "minimal");
+assert.equal(segReqPayload.reasoning_effort, "low", "High thinking must cap at low for fast real-time subtitles");
 assert.equal(segReqPayload.temperature, undefined);
 assert.equal(segReqPayload.response_format.type, "json_schema");
-assert.equal(segReqPayload.response_format.json_schema.name, "youtube_segmentation_cues");
+assert.equal(segReqPayload.response_format.json_schema.name, "youtube_segment_and_translate");
 assert.equal(segReqPayload.response_format.json_schema.strict, true);
 assert.ok(segReqPayload.messages[1].content.includes("BEFORE (read-only context"));
-assert.ok(segReqPayload.messages[1].content.includes("0: [SPK] hello"));
+assert.ok(segReqPayload.messages[1].content.includes("[SPK] hello"));
 assert.ok(segReqPayload.messages[1].content.includes("[PAUSE 1600ms]"));
 assert.ok(segReqPayload.messages[1].content.includes("AFTER (read-only context"));
 segHandle.abort();
 await assert.rejects(segHandle.promise, { name: "AbortError" });
 
-// Gemini native: thinkingLevelOverride: "minimal", responseJsonSchema, and allowGenericSchemaFallback on HTTP 400.
+// Minimal thinking preference is preserved verbatim.
+const minimalHandle = api.requestAiSegmentAndTranslate(
+  [{ start: 1000, end: 2500, text: "hello world" }],
+  "en",
+  { ...settings, thinkingLevel: "minimal" },
+);
+assert.equal(JSON.parse(transport.options.data).reasoning_effort, "minimal");
+minimalHandle.abort();
+await assert.rejects(minimalHandle.promise, { name: "AbortError" });
+
+// Gemini native: capped low thinking, responseJsonSchema, and allowGenericSchemaFallback on HTTP 400.
 const geminiSegSettings = api.cleanSettings({
   ...settings,
   apiFormat: "gemini-native",
@@ -393,14 +522,14 @@ const geminiSegSettings = api.cleanSettings({
   model: "gemini-seg-fallback-model",
   thinkingLevel: "high",
 });
-const geminiSegHandle = api.requestAiSegmentation(
+const geminiSegHandle = api.requestAiSegmentAndTranslate(
   [{ start: 1000, end: 2500, text: "hello world" }],
   "en",
   geminiSegSettings,
 );
 const geminiFirstPayload = JSON.parse(transport.options.data);
 assert.equal(geminiFirstPayload.generationConfig.temperature, undefined);
-assert.equal(geminiFirstPayload.generationConfig.thinkingConfig.thinkingLevel, "minimal");
+assert.equal(geminiFirstPayload.generationConfig.thinkingConfig.thinkingLevel, "low");
 assert.equal(geminiFirstPayload.generationConfig.responseMimeType, "application/json");
 assert.deepEqual(geminiFirstPayload.generationConfig.responseJsonSchema.required, ["cues"]);
 transport.options.onload({
@@ -415,17 +544,21 @@ transport.options.onload({
     candidates: [
       {
         finishReason: "STOP",
-        content: { parts: [{ text: JSON.stringify({ cues: [{ s: 0, e: 0, t: "Hello world." }] }) }] },
+        content: {
+          parts: [{ text: JSON.stringify({ cues: [{ src: "Hello world.", tr: "你好世界。" }] }) }],
+        },
       },
     ],
   }),
 });
 const geminiSegResult = await geminiSegHandle.promise;
-assert.deepEqual(plain(geminiSegResult), [{ start: 1000, end: 2500, text: "Hello world." }]);
+assert.deepEqual(plain(geminiSegResult), [
+  { start: 1000, end: 2500, text: "Hello world.", translation: "你好世界。", done: true, failed: false },
+]);
 
 // retryInvalidOutput: invalid structured output automatically retries once without response_format.
 const retryInvalidSettings = { ...settings, model: "seg-retry-invalid-model" };
-const retryInvalidHandle = api.requestAiSegmentation(
+const retryInvalidHandle = api.requestAiSegmentAndTranslate(
   [{ start: 1000, end: 2500, text: "hello world" }],
   "en",
   retryInvalidSettings,
@@ -433,10 +566,12 @@ const retryInvalidHandle = api.requestAiSegmentation(
 assert.ok(JSON.parse(transport.options.data).response_format);
 replyRawChat(transport.options, "not json");
 assert.equal("response_format" in JSON.parse(transport.options.data), false);
-replySegCues(transport.options, [{ s: 0, e: 0, t: "Hello world." }]);
-assert.deepEqual(plain(await retryInvalidHandle.promise), [{ start: 1000, end: 2500, text: "Hello world." }]);
+replySegCues(transport.options, [{ src: "Hello world.", tr: "你好世界。" }]);
+assert.deepEqual(plain(await retryInvalidHandle.promise), [
+  { start: 1000, end: 2500, text: "Hello world.", translation: "你好世界。", done: true, failed: false },
+]);
 
-// reconcileSegmentedCues: ±1..2 lexical boundary auto-snap.
+// alignSegmentedCues: exact word-level timestamps without any integer index counting.
 const snapFrags = [
   { start: 0, end: 400, text: "Moses" },
   { start: 400, end: 800, text: "had" },
@@ -445,47 +580,24 @@ const snapFrags = [
   { start: 1700, end: 2200, text: "thought" },
   { start: 2200, end: 2800, text: "so" },
 ];
-const snappedCues = api.reconcileSegmentedCues(
+const alignedExact = api.reconcileSegmentedCues(
   JSON.stringify({
     cues: [
-      { s: 0, e: 3, t: "Moses had died." }, // off by +1 at end
-      { s: 4, e: 5, t: "I thought so." }, // off by +1 at start
+      { src: "Moses had died.", tr: "摩西已經過世了。" },
+      { src: "I thought so.", tr: "我也是這麼想的。" },
     ],
   }),
   snapFrags,
   "en",
+  { requireTranslation: true },
 );
-assert.deepEqual(plain(snappedCues), [
-  { start: 0, end: 1300, text: "Moses had died." },
-  { start: 1300, end: 2800, text: "I thought so." },
+assert.deepEqual(plain(alignedExact), [
+  { start: 0, end: 1300, text: "Moses had died.", translation: "摩西已經過世了。", done: true, failed: false },
+  { start: 1300, end: 2800, text: "I thought so.", translation: "我也是這麼想的。", done: true, failed: false },
 ]);
 
-const snapTwoFrags = [
-  { start: 0, end: 400, text: "First" },
-  { start: 400, end: 800, text: "word" },
-  { start: 800, end: 1200, text: "ends" },
-  { start: 1200, end: 1600, text: "here" },
-  { start: 1600, end: 2000, text: "next" },
-  { start: 2000, end: 2500, text: "part" },
-  { start: 2500, end: 3100, text: "finishes" },
-];
-const snappedTwo = api.reconcileSegmentedCues(
-  JSON.stringify({
-    cues: [
-      { s: 0, e: 1, t: "First word ends here." }, // off by -2 at end
-      { s: 4, e: 6, t: "Next part finishes." },
-    ],
-  }),
-  snapTwoFrags,
-  "en",
-);
-assert.deepEqual(plain(snappedTwo), [
-  { start: 0, end: 1600, text: "First word ends here." },
-  { start: 1600, end: 3100, text: "Next part finishes." },
-]);
-
-// Verifier regression #3: auto-snap repairs invalid overlapping/pause-crossing origin ranges while still rejecting genuine pause crossings.
-const overlapSnapFrags = [
+// alignSegmentedCues: DP tolerates minor ASR typo fixes ("bout" -> "about") and dropped stutters ("so so") while snapping to exact word boundaries!
+const dpFrags = [
   { start: 0, end: 500, text: "I" },
   { start: 500, end: 1000, text: "thought" },
   { start: 1000, end: 1500, text: "so" },
@@ -493,141 +605,110 @@ const overlapSnapFrags = [
   { start: 2000, end: 2500, text: "bout" },
   { start: 2500, end: 3000, text: "that" },
 ];
-const overlapRepaired = api.reconcileSegmentedCues(
+const dpAligned = api.reconcileSegmentedCues(
   JSON.stringify({
     cues: [
-      { s: 0, e: 2, t: "I thought so." },
-      { s: 2, e: 5, t: "So about that." }, // invalid overlap s=2 <= prev.e=2 + minor typo fix
+      { src: "I thought so.", tr: "我就這樣覺得。" },
+      { src: "So about that.", tr: "說到那件事。" },
     ],
   }),
-  overlapSnapFrags,
+  dpFrags,
   "en",
+  { requireTranslation: true },
 );
-assert.deepEqual(plain(overlapRepaired), [
-  { start: 0, end: 1500, text: "I thought so." },
-  { start: 1500, end: 3000, text: "So about that." },
+assert.deepEqual(plain(dpAligned), [
+  { start: 0, end: 1500, text: "I thought so.", translation: "我就這樣覺得。", done: true, failed: false },
+  { start: 1500, end: 3000, text: "So about that.", translation: "說到那件事。", done: true, failed: false },
 ]);
 
-const pauseBoundaryFrags = [
-  { start: 0, end: 500, text: "Hello" },
-  { start: 500, end: 1000, text: "world" },
-  { start: 2500, end: 3000, text: "world" }, // repeated word across >1000ms silence
-  { start: 3000, end: 3500, text: "again" },
+// alignSegmentedCues: Coarse Japanese fragments can split mid-fragment and recombine across fragments cleanly!
+const coarseJaFrags = [
+  { start: 0, end: 3500, text: "前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル" },
+  { start: 3500, end: 3700, text: "2" },
+  { start: 3700, end: 7200, text: "やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。" },
 ];
-assert.throws(
-  () =>
-    api.reconcileSegmentedCues(
-      JSON.stringify({ cues: [{ s: 0, e: 3, t: "Hello world world again." }] }),
-      pauseBoundaryFrags,
-      "en",
-    ),
-  /silence gap/,
-);
-
-// reconcileSegmentedCues: [i, i] single over-long fragment proportional sub-split.
-const singleLongFrags = [
-  {
-    start: 10000,
-    end: 16000,
-    text: "First short clause and then a much longer second clause with extra words here",
-  },
-  { start: 17500, end: 19500, text: "after a clear silence" },
-];
-const subSplitCues = api.reconcileSegmentedCues(
+const jaCrossFrag = api.reconcileSegmentedCues(
   JSON.stringify({
     cues: [
-      { s: 0, e: 0, t: "First short clause," },
-      { s: 0, e: 0, t: "and then a much longer second clause with extra words here." },
-      { s: 1, e: 1, t: "After a clear silence." },
+      { src: "前回の発行よりなんなら余裕悪くね？どう？", tr: "比起上次是不是輕鬆多了？你覺得呢？" },
+      { src: "今回ちょっとイン価がレベル2やからね。", tr: "畢竟這次印記是等級 2 嘛。" },
+      { src: "もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。", tr: "說不定那個傷害會超級痛。" },
     ],
   }),
-  singleLongFrags,
-  "en",
+  coarseJaFrags,
+  "ja",
+  { requireTranslation: true },
 );
-assert.equal(subSplitCues.length, 3);
-assert.equal(subSplitCues[0].start, 10000);
-assert.equal(subSplitCues[0].end, subSplitCues[1].start);
-assert.equal(subSplitCues[1].end, 16000);
-assert.ok(subSplitCues[0].end - subSplitCues[0].start >= 200);
-assert.ok(
-  subSplitCues[1].end - subSplitCues[1].start > subSplitCues[0].end - subSplitCues[0].start,
-  "Proportional sub-split must allocate more time to the longer clause",
-);
-assert.equal(subSplitCues[2].start, 17500);
-assert.equal(subSplitCues[2].end, 19500);
+assert.equal(jaCrossFrag.length, 3);
+assert.equal(jaCrossFrag[0].start, 0);
+assert.ok(jaCrossFrag[0].end > 1500 && jaCrossFrag[0].end < 2500);
+assert.equal(jaCrossFrag[1].start, jaCrossFrag[0].end, "Mid-fragment split must be seamless");
+assert.ok(jaCrossFrag[1].end > 3700 && jaCrossFrag[1].end < 4600, "Middle sentence must cross Fragment 0 + 1 + head of Fragment 2");
+assert.equal(jaCrossFrag[2].start, jaCrossFrag[1].end);
+assert.equal(jaCrossFrag[2].end, 7200);
 
-// reconcileSegmentedCues: hard >1000ms silence rejection, invalid index rejection, length divergence, & >2000ms timing gap.
-assert.throws(
-  () =>
-    api.reconcileSegmentedCues(
-      JSON.stringify({
-        cues: [{ s: 0, e: 1, t: "First short clause and then a much longer second clause with extra words here after a clear silence." }],
-      }),
-      singleLongFrags,
-      "en",
-    ),
-  /silence gap/,
-);
-assert.throws(
-  () => api.reconcileSegmentedCues(JSON.stringify({ cues: [{ s: 0, e: 5, t: "Out of bounds." }] }), singleLongFrags, "en"),
-  /missing valid s\/e\/t/,
-);
-assert.throws(
-  () => api.reconcileSegmentedCues(JSON.stringify({ cues: [{ s: 0, e: 0, t: "x" }, { s: 1, e: 1, t: "y" }] }), singleLongFrags, "en"),
-  /diverged/,
-);
-
-// hasTimingCoverageGap direct & via reconcileSegmentedCues (>2000ms hole despite >=85% fragment count & >=65% text length).
-const gapFrags = [
-  ...Array.from({ length: 19 }, (_, i) => ({
-    start: i * 400,
-    end: i * 400 + 380,
-    text: `word${i}`,
-  })),
-  { start: 8000, end: 11200, text: "omitted" }, // 3200ms > 2000ms gap
+// alignSegmentedCues: dead-air silence clamp (>2.2s gap) clamps without discarding the window,
+// while hallucinated/wrong-language src is rejected cleanly.
+const deadAirFrags = [
+  { start: 0, end: 1500, text: "Hello there friend" },
+  { start: 6000, end: 6400, text: "ok" },
 ];
-assert.equal(
-  api.hasTimingCoverageGap(gapFrags, [{ start: 0, end: 7580, text: "covered" }], 2000),
-  true,
+const deadAirClamped = api.alignSegmentedCues(
+  deadAirFrags,
+  [{ src: "Hello there friend ok", tr: "哈囉朋友好的" }],
+  "en",
+  { requireTranslation: true },
 );
-assert.equal(
-  api.hasTimingCoverageGap(
-    gapFrags,
-    [
-      { start: 0, end: 7580, text: "covered" },
-      { start: 8000, end: 11200, text: "omitted" },
-    ],
-    2000,
-  ),
-  false,
+assert.equal(deadAirClamped.length, 1);
+assert.equal(deadAirClamped[0].start, 0);
+assert.equal(deadAirClamped[0].end, 1500, "Cue crossing >2.2s dead-air gap must clamp to dominant side instead of freezing across silence");
+
+assert.throws(
+  () =>
+    api.reconcileSegmentedCues(
+      JSON.stringify({ cues: [{ src: "完全不相關的中文胡言亂語測試內容", tr: "譯文" }] }),
+      snapFrags,
+      "en",
+      { requireTranslation: true },
+    ),
+  /did not match|diverged/,
 );
 assert.throws(
   () =>
     api.reconcileSegmentedCues(
-      JSON.stringify({
-        cues: [{ s: 0, e: 18, t: gapFrags.slice(0, 19).map((f) => f.text).join(" ") }],
-      }),
-      gapFrags,
+      JSON.stringify({ cues: [{ src: "Moses had died." }] }),
+      snapFrags,
       "en",
+      { requireTranslation: true },
     ),
-  /timing gap/,
+  /missing translation/,
 );
 
-// 5. Deterministic anchor windows (buildSegmentWindows), per-window baseline, & segmentationCacheKey (youtube-seg-v8).
+// reconstructWindowCuesFromTimestamps restores source slices from zero-source-text persistent cache entries.
+const reconstructed = api.reconstructWindowCuesFromTimestamps(snapFrags, [
+  { s: 0, e: 1300, tr: "摩西已經過世了。" },
+  { s: 1300, e: 2800, tr: "我也是這麼想的。" },
+]);
+assert.deepEqual(plain(reconstructed), [
+  { start: 0, end: 1300, text: "Moses had died", translation: "摩西已經過世了。", done: true, failed: false },
+  { start: 1300, end: 2800, text: "I thought so", translation: "我也是這麼想的。", done: true, failed: false },
+]);
+
+// 5. Prosodic anchor windows (buildSegmentWindows), dead-air split, hanger avoidance, & cache keys.
 // 5a. Ignores 1ms inter-word jitter in tail trim and breaks on terminal punctuation instead.
-const jitterFrags = Array.from({ length: 90 }, (_, i) => ({
-  start: i * 300 + (i > 0 ? 1 : 0), // 1ms jitter gap after every word
-  end: (i + 1) * 300,
-  text: i === 65 ? "sentence." : `w${i}`,
+const jitterFrags = Array.from({ length: 65 }, (_, i) => ({
+  start: i * 250 + (i > 0 ? 1 : 0), // 1ms jitter gap after every word
+  end: (i + 1) * 250,
+  text: i === 45 ? "sentence." : `w${i}`,
 }));
 const jitterWindows = api.buildSegmentWindows(jitterFrags);
-assert.equal(jitterWindows[0].endIdx, 65, "Tail trim must ignore 1ms jitter and break on terminal punctuation");
+assert.equal(jitterWindows[0].endIdx, 45, "Tail trim must ignore 1ms jitter and break on terminal punctuation");
 
 // 5b. Priority order: >1000ms silence > >=600ms silence > speakerChange > terminal punctuation.
 const makePriorityFrags = ({ hardSilenceAt = -1, softSilenceAt = -1, speakerAt = -1, punctAt = -1 }) => {
   const list = [];
   let t = 0;
-  for (let i = 0; i < 90; i++) {
+  for (let i = 0; i < 65; i++) {
     if (i === hardSilenceAt + 1 && hardSilenceAt >= 0) t += 1200;
     else if (i === softSilenceAt + 1 && softSilenceAt >= 0) t += 700;
     else if (i > 0) t += 2; // 2ms jitter
@@ -643,32 +724,50 @@ const makePriorityFrags = ({ hardSilenceAt = -1, softSilenceAt = -1, speakerAt =
   }
   return list;
 };
-// Inside [75%, 100%] of 80-frag window => indices [60..79]:
+// Inside [55%, 100%] of 55-frag window => indices [30..54]:
 assert.equal(
   api.buildSegmentWindows(
-    makePriorityFrags({ hardSilenceAt: 62, softSilenceAt: 68, speakerAt: 72, punctAt: 76 }),
+    makePriorityFrags({ hardSilenceAt: 36, softSilenceAt: 42, speakerAt: 46, punctAt: 50 }),
   )[0].endIdx,
-  62,
+  36,
   ">1000ms silence must beat >=600ms silence, speakerChange, and punctuation",
 );
 assert.equal(
-  api.buildSegmentWindows(makePriorityFrags({ softSilenceAt: 64, speakerAt: 72, punctAt: 76 }))[0].endIdx,
-  64,
+  api.buildSegmentWindows(makePriorityFrags({ softSilenceAt: 38, speakerAt: 46, punctAt: 50 }))[0].endIdx,
+  38,
   ">=600ms silence must beat speakerChange and punctuation",
 );
 assert.equal(
-  api.buildSegmentWindows(makePriorityFrags({ speakerAt: 69, punctAt: 76 }))[0].endIdx,
-  68,
-  "speakerChange on next fragment (69) must end window at 68 and beat punctuation",
+  api.buildSegmentWindows(makePriorityFrags({ speakerAt: 43, punctAt: 50 }))[0].endIdx,
+  42,
+  "speakerChange on next fragment (43) must end window at 42 and beat punctuation",
 );
 assert.equal(
-  api.buildSegmentWindows(makePriorityFrags({ punctAt: 73 }))[0].endIdx,
-  73,
+  api.buildSegmentWindows(makePriorityFrags({ punctAt: 47 }))[0].endIdx,
+  47,
   "Terminal punctuation must be used when no >=600ms silence or speakerChange exists",
 );
 
+// 5b2. Jump-cut unpunctuated ASR avoids guillotining right after a syntactic hanger ("the") and breaks cleanly on dead air >=2.5s.
+const hangerFrags = Array.from({ length: 65 }, (_, i) => ({
+  start: i * 250,
+  end: (i + 1) * 250,
+  text: i === 54 ? "the" : i === 53 ? "at" : i === 52 ? "look" : `word${i}`,
+}));
+const hangerWindows = api.buildSegmentWindows(hangerFrags);
+assert.notEqual(hangerWindows[0].endIdx, 54, "Window tail must never cut right after determiner 'the'");
+assert.notEqual(hangerWindows[0].endIdx, 53, "Window tail must never cut right after preposition 'at'");
+assert.equal(hangerWindows[0].endIdx, 52);
+
+const deadAirWindowFrags = [
+  { start: 0, end: 1000, text: "First island." },
+  { start: 4000, end: 5000, text: "Second island after 3s silence." },
+];
+const deadAirWindows = api.buildSegmentWindows(deadAirWindowFrags);
+assert.equal(deadAirWindows.length, 2, "Dead air >=2.5s must split into separate windows immediately");
+
 // 5c. Per-window baseline prevents straddling-cue deletion on splice.
-const twoWinFrags = Array.from({ length: 100 }, (_, i) => ({
+const twoWinFrags = Array.from({ length: 80 }, (_, i) => ({
   start: i * 350,
   end: i * 350 + 340,
   text: `token${i}`,
@@ -696,7 +795,7 @@ api.spliceSegmentedCues(
   perWinSession,
   win0.start,
   win0.end,
-  [{ start: win0.start, end: win0.end, text: "Segmented window zero." }],
+  [{ start: win0.start, end: win0.end, text: "Segmented window zero.", translation: "視窗零譯文。", done: true }],
   0,
 );
 const win1CuesAfter = perWinSession.cues.filter((c) => c.windowIndex === 1);
@@ -705,8 +804,10 @@ assert.deepEqual(
   win1CuesBefore.map((c) => c.text),
   "Splicing window 0 must preserve every window 1 baseline cue intact",
 );
+assert.equal(perWinSession.cues[0].done, true);
+assert.equal(perWinSession.cues[0].translation, "視窗零譯文。");
 
-// 5d. segmentationCacheKey (youtube-seg-v8) is independent of targetLanguage and thinkingLevel.
+// 5d. segmentationCacheKey (youtube-seg-v9) is independent of targetLanguage while windowTranslationCacheKey distinguishes targetLanguage.
 const segKeyA = api.segmentationCacheKey(raw.slice(0, 4), "en", {
   ...settings,
   targetLanguage: "zh-TW",
@@ -720,6 +821,10 @@ const segKeyB = api.segmentationCacheKey(raw.slice(0, 4), "en", {
 const segKeyDiffLang = api.segmentationCacheKey(raw.slice(0, 4), "de", settings);
 assert.equal(segKeyA, segKeyB);
 assert.notEqual(segKeyA, segKeyDiffLang);
+assert.notEqual(
+  api.windowTranslationCacheKey(raw.slice(0, 4), "en", { ...settings, targetLanguage: "zh-TW" }),
+  api.windowTranslationCacheKey(raw.slice(0, 4), "en", { ...settings, targetLanguage: "ja" }),
+);
 
 // 6. Track selection, caption URLs, and native bilingual merge (many-to-one & 1-to-many).
 const videoId = "abcdefghijk";
@@ -768,6 +873,7 @@ assert.equal(mergedOneToMany[1].translation, "第一句與第二句。");
 delete storage["youtube-preferences-v1"];
 const defaultPrefs = api.loadSubtitlePreferences();
 assert.equal("smartContext" in defaultPrefs, false);
+assert.equal(defaultPrefs.waitForNearby, true, "Wait for nearby captions must default to enabled");
 assert.equal(defaultPrefs.backdropOpacity, 0.42);
 
 const noCtxHandle = api.requestSubtitleTranslation(
@@ -807,11 +913,11 @@ assert.equal(
   api.subtitleCueCacheKey("Gift", settings, "en"),
 );
 
-// 8. Zero-pause progressive pipeline, 1.2s grace window, imminent fallback cap, bisect retry,
-//    full-batch fill, contextBefore/After, single-batch error isolation, & identity guard.
+// 8. Zero-pause single-stage concurrent pipeline, zero-source-text persistent reload cache,
+//    automatic two-stage fallback, full-batch fill, contextBefore/After, single-batch error isolation, & identity guard.
 const makeSession = (
   frags,
-  { currentTime = 1.2, paused = false, smart = true, graceUntil = undefined, modelSettings = settings } = {},
+  { currentTime = 1.2, paused = false, smart = true, modelSettings = settings } = {},
 ) => {
   const video = {
     currentTime,
@@ -841,9 +947,10 @@ const makeSession = (
     failedSegmentWindows: new Set(),
     segmentedStarts: new Set(),
     failedSegmentStarts: new Set(),
+    segmentPromises: new Set(),
+    inFlightWindows: new Set(),
     translatePromises: new Set(),
     activeRequests: new Set(),
-    segmentPromise: null,
     automatic: true,
     needsSegmentation: true,
     preSegmented: false,
@@ -854,9 +961,10 @@ const makeSession = (
     running: false,
     error: null,
     seekTimer: null,
-    graceTimer: null,
+    waitTimer: null,
     transientRetryTimer: null,
-    graceUntil,
+    waitingForNearby: false,
+    pendingNearbyHold: false,
     displayedCue: null,
     cacheSnapshot: {},
     controller: new AbortController(),
@@ -865,49 +973,84 @@ const makeSession = (
   return s;
 };
 
-// 8a. Zero-pause start + 1.2s grace prevents premature baseline translation, then translates AI cues cleanly.
+// 8a. Optional waitForNearby (enabled by default): holds playback briefly while uncached nearby cue resolves,
+//     auto-resumes immediately once ready, never pauses on cache hit, and skips hold when waitForNearby=false.
 delete storage["youtube-cache-v1"];
 api.clearSessionCaches();
-const twoStageSession = makeSession(raw.slice(0, 4), { currentTime: 1.2, paused: false, smart: true });
-api.setSession(twoStageSession);
-const runPromise = api.pumpSubtitleQueue(twoStageSession);
-assert.equal(twoStageSession.video.paused, false, "Playback must NEVER be auto-paused");
-assert.equal(twoStageSession.video.pauseCount, 0);
-assert.ok(twoStageSession.graceUntil > Date.now(), "1.2s grace window must be armed");
-assert.equal(api.isCueBlockedBySegmentation(twoStageSession, twoStageSession.cues[0], 1200), true);
-assert.equal(twoStageSession.translatePromises.size, 0, "Baseline translation must wait during grace window");
-assert.ok(transport.options.data.includes("Re-segment these subtitles"));
-replySegCues(transport.options, [{ s: 0, e: 3, t: "When we arrived, we sat down." }]);
-await flushMicrotasks();
-assert.equal(twoStageSession.video.paused, false);
-replyTranslations(transport.options, ["我們到達後便坐下。"]);
+const waitSession = makeSession(raw.slice(0, 4), { currentTime: 1.2, paused: false, smart: true });
+waitSession.preferences.waitForNearby = true;
+waitSession.pendingNearbyHold = true;
+api.setSession(waitSession);
+const histBeforeSingle = transport.history.length;
+const runPromise = api.pumpSubtitleQueue(waitSession);
+assert.equal(waitSession.waitingForNearby, true, "Active playback with uncached nearby cue must hold when waitForNearby=true");
+assert.equal(waitSession.video.paused, true);
+assert.equal(waitSession.video.pauseCount, 1);
+assert.equal(waitSession.translatePromises.size, 0, "Unsegmented window must not race a duplicate translation batch");
+assert.equal(waitSession.segmentPromises.size, 1);
+assert.ok(transport.options.data.includes("Segment and translate these subtitles"));
+replySegCues(transport.options, [{ src: "When we arrived, we sat down.", tr: "我們到達後便坐下。" }]);
 await runPromise;
-assert.equal(twoStageSession.cues[0].translation, "我們到達後便坐下。");
-assert.equal(twoStageSession.video.pauseCount, 0);
+assert.equal(transport.history.length, histBeforeSingle + 1, "Single-stage must finish in ONE API request");
+assert.equal(waitSession.waitingForNearby, false, "Hold must release immediately once nearby window completes");
+assert.equal(waitSession.video.paused, false, "Playback must auto-resume once nearby caption is ready");
+assert.equal(waitSession.video.playCount, 1);
+assert.equal(waitSession.cues[0].text, "When we arrived, we sat down.");
+assert.equal(waitSession.cues[0].translation, "我們到達後便坐下。");
+assert.equal(waitSession.cues[0].done, true);
 // Privacy check: no raw source text persisted in GM_setValue cache.
 assert.ok(Object.keys(storage["youtube-cache-v1"]).length > 0);
 assert.ok(!JSON.stringify(storage["youtube-cache-v1"]).includes("When we arrived"));
 
-// 8b. After 1.2s grace expires while AI is still pending, ONLY imminent <=2 cues within 4s are released.
-const graceFrags = Array.from({ length: 6 }, (_, i) => ({
-  start: 1000 + i * 1600,
-  end: 2400 + i * 1600,
-  text: `Sentence number ${i} with enough words so optimizer keeps every single cue completely separate.`,
-}));
-const graceSession = makeSession(graceFrags, {
-  currentTime: 1.0,
-  paused: false,
-  smart: true,
-  graceUntil: Date.now() + 5000,
-});
-assert.equal(api.nextTranslationBatch(graceSession, 1000, 1).length, 0);
-graceSession.graceUntil = Date.now() - 1; // grace expired
-assert.equal(api.isCueBlockedBySegmentation(graceSession, graceSession.cues[0], 1000), false);
-assert.equal(api.isCueBlockedBySegmentation(graceSession, graceSession.cues[5], 1000), true);
-const fallbackBatch = api.nextTranslationBatch(graceSession, 1000, 1);
-assert.equal(fallbackBatch.length, 2, "Post-grace fallback must cap at IMMINENT_FALLBACK_MAX_CUES = 2");
-assert.equal(fallbackBatch[0].start, 1000);
-assert.equal(fallbackBatch[1].start, 2600);
+// When waitForNearby=false, playback is never paused even for uncached windows.
+delete storage["youtube-cache-v1"];
+api.clearSessionCaches();
+const noWaitSession = makeSession(raw.slice(0, 4), { currentTime: 1.2, paused: false, smart: true });
+noWaitSession.preferences.waitForNearby = false;
+noWaitSession.pendingNearbyHold = true;
+api.setSession(noWaitSession);
+const noWaitRun = api.pumpSubtitleQueue(noWaitSession);
+assert.equal(noWaitSession.waitingForNearby, false);
+assert.equal(noWaitSession.video.paused, false);
+assert.equal(noWaitSession.video.pauseCount, 0);
+replySegCues(transport.options, [{ src: "When we arrived, we sat down.", tr: "我們到達後便坐下。" }]);
+await noWaitRun;
+
+// 8b. Simulated page reload: clearing SEGMENTATION_MEM_CACHE still restores segmented + translated cues in 0ms
+//     from persistent cache AND does not pause even with waitForNearby=true!
+api.clearSessionCaches();
+const reloadSession = makeSession(raw.slice(0, 4), { currentTime: 1.2, paused: false, smart: true });
+reloadSession.preferences.waitForNearby = true;
+reloadSession.pendingNearbyHold = true;
+reloadSession.cacheSnapshot = null; // triggers loadCache() from storage["youtube-cache-v1"]
+api.setSession(reloadSession);
+const histBeforeReload = transport.history.length;
+await api.pumpSubtitleQueue(reloadSession);
+assert.equal(transport.history.length, histBeforeReload, "Reload must hit zero-source-text persistent window cache with 0 API calls");
+assert.equal(reloadSession.video.pauseCount, 0, "Cached reload must never pause playback");
+assert.equal(reloadSession.waitingForNearby, false);
+assert.equal(reloadSession.cues[0].translation, "我們到達後便坐下。");
+assert.equal(reloadSession.cues[0].done, true);
+
+// 8b2. Concurrent 2-window dispatch: two windows in lookahead launch in parallel without duplicate picks.
+delete storage["youtube-cache-v1"];
+api.clearSessionCaches();
+const twoIslandFrags = [
+  { start: 0, end: 1500, text: "First island sentence." },
+  { start: 6000, end: 8000, text: "Second island after dead air." },
+];
+const concSession = makeSession(twoIslandFrags, { currentTime: 0.2, paused: false, smart: true });
+assert.equal(concSession.segmentWindows.length, 2);
+api.setSession(concSession);
+const histBeforeConc = transport.history.length;
+const concRun = api.pumpSubtitleQueue(concSession);
+const concReqs = transport.history.slice(histBeforeConc);
+assert.equal(concReqs.length, 2, "Up to MAX_CONCURRENT_SEGMENT_WINDOWS=2 windows must dispatch in parallel");
+replySegCues(concReqs[0], [{ src: "First island sentence.", tr: "第一段。" }]);
+replySegCues(concReqs[1], [{ src: "Second island after dead air.", tr: "第二段。" }]);
+await concRun;
+assert.equal(concSession.cues[0].translation, "第一段。");
+assert.equal(concSession.cues[1].translation, "第二段。");
 
 // 8c. Full-batch fill packs past 30s lookahead edge once triggered inside 30s.
 const edgeFrags = [
@@ -949,62 +1092,11 @@ await ctxRun;
 assert.equal(ctxSession.cues[2].translation, "譯2");
 assert.equal(ctxSession.cues[8].translation, "譯8");
 
-// 8e. Live half-chunk bisect retry in ensureSegmentationLoop (>=12 fragments, splits at internal silence).
-delete storage["youtube-cache-v1"];
-api.clearSessionCaches();
-const bisectFrags = Array.from({ length: 14 }, (_, i) => {
-  const offset = i >= 7 ? 1200 : 0; // 1200ms silence between index 6 and index 7
-  return {
-    start: i * 500 + offset,
-    end: i * 500 + 420 + offset,
-    text: `part${i}`,
-  };
-});
-const bisectSettings = { ...settings, model: "bisect-test-model" };
-const bisectSession = makeSession(bisectFrags, {
-  currentTime: 0.2,
-  paused: false,
-  smart: true,
-  modelSettings: bisectSettings,
-});
-api.setSession(bisectSession);
-const bisectHistStart = transport.history.length;
-const bisectRun = api.pumpSubtitleQueue(bisectSession);
-// Full window attempt 1 (schema) + attempt 2 (retryInvalidOutput fallback) both fail with invalid output:
-replyRawChat(transport.options, "not valid json 1");
-await flushMicrotasks();
-replyRawChat(transport.options, "not valid json 2");
-await flushMicrotasks();
-// Now bisect fires left half (indices 0..6, 7 fragments):
-const leftReqPayload = JSON.parse(transport.options.data);
-assert.ok(leftReqPayload.messages[1].content.includes("cover indices 0 to 6"));
-assert.ok(leftReqPayload.messages[1].content.includes("AFTER (read-only context"));
-replySegCues(transport.options, [{ s: 0, e: 6, t: "part0 part1 part2 part3 part4 part5 part6." }]);
-await flushMicrotasks();
-// Right half (indices 0..6 representing original 7..13) fails both attempts -> falls back to optimizeSubtitles!
-const rightReqPayload = JSON.parse(transport.options.data);
-assert.ok(rightReqPayload.messages[1].content.includes("BEFORE (read-only context"));
-assert.ok(rightReqPayload.messages[1].content.includes("part7"));
-replyRawChat(transport.options, "bad right 1");
-await flushMicrotasks();
-replyRawChat(transport.options, "bad right 2");
-await flushMicrotasks();
-// Bisect spliced left AI cue + right baseline cue -> translation batch fires for both:
-assert.equal(bisectSession.segmentedWindows.has(0), true);
-assert.equal(bisectSession.cues.length, 2);
-assert.equal(bisectSession.cues[0].text, "part0 part1 part2 part3 part4 part5 part6.");
-assert.ok(bisectSession.cues[1].text.includes("part7"));
-replyTranslations(transport.options, ["前半譯文。", "後半基線譯文。"]);
-await bisectRun;
-assert.equal(bisectSession.cues[0].translation, "前半譯文。");
-assert.equal(bisectSession.cues[1].translation, "後半基線譯文。");
-assert.ok(transport.history.length > bisectHistStart + 4);
-
-// 8f. Small window (<12 frags) invalid AI segmentation falls back cleanly to local baseline without pausing.
+// 8e. Automatic Two-Stage fallback: invalid single-stage output falls back cleanly to local optimizeSubtitles + 1-to-1 translation batch!
 delete storage["youtube-cache-v1"];
 api.clearSessionCaches();
 const fbFrags = raw.slice(0, 4).map((f) => ({ ...f, start: f.start + 200, end: f.end + 200 }));
-const fbSettings = { ...settings, model: "small-fallback-model" };
+const fbSettings = { ...settings, model: "single-fallback-model" };
 const fallbackSession = makeSession(fbFrags, {
   currentTime: 1.4,
   paused: false,
@@ -1013,15 +1105,17 @@ const fallbackSession = makeSession(fbFrags, {
 });
 api.setSession(fallbackSession);
 const fbRun = api.pumpSubtitleQueue(fallbackSession);
+// Attempt 1 (schema) + Attempt 2 (retryInvalidOutput without schema) both return invalid JSON:
 replyRawChat(transport.options, "not valid json");
 await flushMicrotasks();
 replyRawChat(transport.options, "still not valid json");
 await flushMicrotasks();
 assert.ok(fallbackSession.failedSegmentWindows.has(0));
 assert.ok(fallbackSession.failedSegmentStarts.has(fbFrags[0].start));
-replyTranslations(transport.options, ["基線譯文。"]);
+// Two-stage 1-to-1 translation batch automatically fires for the local baseline cue:
+replyTranslations(transport.options, ["自動雙階段保底譯文。"]);
 await fbRun;
-assert.equal(fallbackSession.cues[0].translation, "基線譯文。");
+assert.equal(fallbackSession.cues[0].translation, "自動雙階段保底譯文。");
 assert.equal(fallbackSession.video.paused, false);
 assert.equal(fallbackSession.video.pauseCount, 0);
 
@@ -1160,7 +1254,7 @@ let oldSegAborted = false;
 oldSegReq.onabort = () => {
   oldSegAborted = true;
 };
-assert.ok(resegSession.segmentPromise !== null, "Old segmentation must be in-flight");
+assert.ok(resegSession.segmentPromises.size > 0, "Old segmentation must be in-flight");
 // Synchronously toggle smart=false and resegment while video is paused and old request is in-flight:
 resegSession.preferences.smart = false;
 const histBeforeReseg = transport.history.length;
@@ -1186,10 +1280,9 @@ const memSession = makeSession(raw.slice(0, 4), {
 });
 api.setSession(memSession);
 const memRun1 = api.pumpSubtitleQueue(memSession);
-replySegCues(transport.options, [{ s: 0, e: 3, t: "When we arrived, we sat down." }]);
-await flushMicrotasks();
-replyTranslations(transport.options, ["中文譯文。"]);
+replySegCues(transport.options, [{ src: "When we arrived, we sat down.", tr: "中文譯文。" }]);
 await memRun1;
+assert.equal(memSession.cues[0].translation, "中文譯文。");
 
 // Switch targetLanguage to "ja" and resegment -> hits SEGMENTATION_MEM_CACHE (0 new segmentation requests!).
 memSession.settings = cacheMemSettingsB;
@@ -1198,7 +1291,7 @@ api.resegmentYoutubeSubtitles();
 await flushMicrotasks();
 const postHitReqs = transport.history.slice(histBeforeMemHit);
 assert.equal(postHitReqs.length, 1, "Switching targetLanguage must reuse SEGMENTATION_MEM_CACHE and only translate");
-assert.ok(!postHitReqs[0].data.includes("Re-segment these subtitles"));
+assert.ok(!postHitReqs[0].data.includes("Segment and translate these subtitles"));
 replyTranslations(postHitReqs[0], ["日本語訳。"]);
 await flushMicrotasks();
 assert.equal(memSession.cues[0].translation, "日本語訳。");
@@ -1211,7 +1304,7 @@ const histBeforeCleared = transport.history.length;
 api.resegmentYoutubeSubtitles();
 await flushMicrotasks();
 const postClearReqs = transport.history.slice(histBeforeCleared);
-assert.ok(postClearReqs[0].data.includes("Re-segment these subtitles"), "clearSessionCaches must evict SEGMENTATION_MEM_CACHE");
+assert.ok(postClearReqs[0].data.includes("Segment and translate these subtitles"), "clearSessionCaches must evict SEGMENTATION_MEM_CACHE");
 api.cancelSubtitleRequest(memSession);
 
 // 10. Active-cue anti-flicker lock, calm status pill, & translationOnly pending indicator (renderSubtitles unit check).
@@ -1313,7 +1406,7 @@ api.cancelSubtitleRequest(memSession);
 }
 
 // 10b. Verifier regressions #1 & #2: no status-pill flash on silence gaps during active lookahead,
-//      plus 1ms-early setTimeout clock-skew safety on graceTimer & staggered transientRetryTimer.
+//      plus 1ms-early setTimeout clock-skew safety on staggered transientRetryTimer.
 {
   let fakeNow = 100000;
   let nextTimerId = 1;
@@ -1364,14 +1457,16 @@ api.cancelSubtitleRequest(memSession);
       saveCache: (entries) => ({ ...entries }),
       optimizeSubtitles: api.optimizeSubtitles,
       segmentationCacheKey: api.segmentationCacheKey,
+      windowTranslationCacheKey: api.windowTranslationCacheKey,
+      reconstructWindowCuesFromTimestamps: api.reconstructWindowCuesFromTimestamps,
       subtitleCueCacheKey: api.subtitleCueCacheKey,
-      requestAiSegmentation: (frags) => {
+      requestAiSegmentAndTranslate: (frags) => {
         let resolveReq, rejectReq;
         const promise = new Promise((res, rej) => {
           resolveReq = res;
           rejectReq = rej;
         });
-        const handle = { kind: "seg", frags, promise, resolve: resolveReq, reject: rejectReq, abort() {} };
+        const handle = { kind: "segtr", frags, promise, resolve: resolveReq, reject: rejectReq, abort() {} };
         reqQueue.push(handle);
         return handle;
       },
@@ -1402,14 +1497,14 @@ api.cancelSubtitleRequest(memSession);
   view.controls.hidden = true;
   clockSandbox.setView(view);
 
-  // Part A: Status pill must NOT flash on silence gap (t=3.0s) between translated cues while Window 1 lookahead is still segmenting.
+  // Part A: Status pill must NOT flash on silence gap (t=3.0s) between translated cues while Window 1 lookahead is still in flight.
   const pillSession = {
     video: { currentTime: 1.0, playbackRate: 1, paused: false, ended: false },
     player: { classList: { contains: () => false } },
     rawFragments: [
       { start: 0, end: 2500, text: "First translated cue right here." },
       { start: 4000, end: 6500, text: "Second translated cue after pause." },
-      { start: 30000, end: 33000, text: "Far lookahead window one cue." },
+      { start: 25000, end: 28000, text: "Far lookahead window one cue." },
     ],
     cues: [],
     segmentWindows: [],
@@ -1417,9 +1512,10 @@ api.cancelSubtitleRequest(memSession);
     failedSegmentWindows: new Set(),
     segmentedStarts: new Set(),
     failedSegmentStarts: new Set(),
+    segmentPromises: new Set(),
+    inFlightWindows: new Set(),
     translatePromises: new Set(),
     activeRequests: new Set(),
-    segmentPromise: null,
     automatic: true,
     needsSegmentation: true,
     preSegmented: false,
@@ -1430,9 +1526,10 @@ api.cancelSubtitleRequest(memSession);
     running: false,
     error: null,
     seekTimer: null,
-    graceTimer: null,
+    waitTimer: null,
     transientRetryTimer: null,
-    graceUntil: undefined,
+    waitingForNearby: false,
+    pendingNearbyHold: false,
     displayedCue: null,
     cacheSnapshot: {},
     controller: new AbortController(),
@@ -1442,44 +1539,37 @@ api.cancelSubtitleRequest(memSession);
   clockSandbox.setSubtitleStatus("Translating nearby captions…", false);
   const pillPump = clockSandbox.pumpSubtitleQueue(pillSession);
 
-  // Window 0 segmentation completes -> Window 1 segmentation starts immediately (stays in-flight!) AND Window 0 translation starts.
-  const win0Seg = reqQueue.shift();
-  assert.equal(win0Seg.kind, "seg");
-  win0Seg.resolve([
-    { start: 0, end: 2500, text: "First translated cue right here." },
-    { start: 4000, end: 6500, text: "Second translated cue after pause." },
+  // Both Window 0 and Window 1 single-stage requests launch concurrently!
+  assert.equal(reqQueue.length, 2, "Window 0 and Window 1 must launch concurrently");
+  const [win0Req, win1Req] = reqQueue;
+  win0Req.resolve([
+    { start: 0, end: 2500, text: "First translated cue right here.", translation: "第一句譯文。", done: true, failed: false },
+    { start: 4000, end: 6500, text: "Second translated cue after pause.", translation: "第二句譯文。", done: true, failed: false },
   ]);
   await flushMicrotasks();
-  const win0Trans = reqQueue.find((r) => r.kind === "trans");
-  const win1Seg = reqQueue.find((r) => r.kind === "seg");
-  assert.ok(win0Trans && win1Seg, "Window 0 translation and Window 1 lookahead segmentation must both be active");
-  win0Trans.resolve(["第一句譯文。", "第二句譯文。"]);
-  await flushMicrotasks();
-  // Window 1 is STILL segmenting (pillSession.segmentPromise !== null), yet non-error status must already be cleared!
-  assert.ok(pillSession.segmentPromise !== null);
-  assert.equal(view.status.textContent, "", "Non-error status must clear once nearby translations apply");
+  // Window 1 is STILL in flight, yet non-error status must already be cleared!
+  assert.equal(pillSession.segmentPromises.size, 1);
+  assert.equal(view.status.textContent, "", "Non-error status must clear once Window 0 completes");
   // Move playhead into the 2500..4000ms silence gap: captions hide AND statusPill must stay hidden (no flash!).
   pillSession.video.currentTime = 3.0;
   clockSandbox.renderSubtitles(pillSession);
   assert.equal(view.captions.hidden, true);
   assert.equal(view.statusPill.hidden, true, "Status pill must NEVER flash during silence gaps while lookahead prefetches");
-  // Clean up pillSession:
-  win1Seg.resolve([{ start: 30000, end: 33000, text: "Far lookahead window one cue." }]);
-  await flushMicrotasks();
-  const win1Trans = reqQueue.find((r) => r.kind === "trans" && r !== win0Trans);
-  if (win1Trans) win1Trans.resolve(["遠端視窗譯文。"]);
+  win1Req.resolve([
+    { start: 25000, end: 28000, text: "Far lookahead window one cue.", translation: "遠端視窗譯文。", done: true, failed: false },
+  ]);
   await pillPump;
   reqQueue.length = 0;
   timers.clear();
 
-  // Part B: 1ms-early graceTimer must still set graceUntil=0 and dispatch imminent fallback cues.
+  // Part B: 1ms-early transientRetryTimer + staggered retryAfter re-arms automatically for later cues.
   const skewSession = {
     ...pillSession,
     video: { currentTime: 0.5, playbackRate: 1, paused: false, ended: false },
     rawFragments: [
       { start: 0, end: 2000, text: "Imminent sentence one with enough words to stay separate." },
       { start: 2200, end: 3800, text: "Imminent sentence two with enough words to stay separate." },
-      { start: 6000, end: 8000, text: "Later sentence three outside imminent fallback window." },
+      { start: 6000, end: 8000, text: "Later sentence three outside first batch." },
     ],
     cues: [],
     segmentWindows: [],
@@ -1487,12 +1577,12 @@ api.cancelSubtitleRequest(memSession);
     failedSegmentWindows: new Set(),
     segmentedStarts: new Set(),
     failedSegmentStarts: new Set(),
+    segmentPromises: new Set(),
+    inFlightWindows: new Set(),
     translatePromises: new Set(),
     activeRequests: new Set(),
-    segmentPromise: null,
-    graceTimer: null,
+    preferences: { smart: false, translationOnly: false },
     transientRetryTimer: null,
-    graceUntil: undefined,
     displayedCue: null,
     cacheSnapshot: {},
     controller: new AbortController(),
@@ -1501,24 +1591,12 @@ api.cancelSubtitleRequest(memSession);
   clockSandbox.setSession(skewSession);
   const skewPump = clockSandbox.pumpSubtitleQueue(skewSession);
   assert.equal(reqQueue.length, 1);
-  assert.equal(reqQueue[0].kind, "seg");
-  const graceId = skewSession.graceTimer;
-  assert.ok(timers.has(graceId), "graceTimer must be scheduled");
-  // Simulate setTimeout firing 1ms EARLY (fakeNow === graceUntil - 1):
-  fakeNow = skewSession.graceUntil - 1;
-  const graceEntry = timers.get(graceId);
-  timers.delete(graceId);
-  graceEntry.fn();
-  assert.equal(skewSession.graceUntil, 0, "graceTimer callback must zero graceUntil against 1ms clock skew");
-  const earlyFallbackTrans = reqQueue.find((r) => r.kind === "trans");
-  assert.ok(earlyFallbackTrans, "1ms-early graceTimer must still dispatch imminent fallback translation");
-  assert.equal(earlyFallbackTrans.input.cues.length, 2);
-
-  // Part C: 1ms-early transientRetryTimer + staggered retryAfter re-arms automatically for later cues.
-  skewSession.cues[2].retryAfter = fakeNow + 15000;
-  // Fail the fallback batch with a transient error (sets retryAfter = fakeNow + 10000 on cues[0..1]):
-  earlyFallbackTrans.reject(new Error("Temporary upstream hiccup"));
+  const firstTrans = reqQueue[0];
+  assert.equal(firstTrans.kind, "trans");
+  // Stagger cue 2 retryAfter manually after failing cues 0..2:
+  firstTrans.reject(new Error("Temporary upstream hiccup"));
   await flushMicrotasks();
+  skewSession.cues[2].retryAfter = fakeNow + 15000;
   const retryId = skewSession.transientRetryTimer;
   assert.ok(timers.has(retryId), "transientRetryTimer must be armed");
   const cue0RetryAt = skewSession.cues[0].retryAfter;

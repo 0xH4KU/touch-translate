@@ -14,20 +14,20 @@
   const MAX_CUE_CHARS_CJK = 30;
   const PAUSE_TIMEOUT_MS = 1000;
   const MIN_STANDALONE_CUE_MS = 1000;
-  const SEGMENT_WINDOW_MS = 25000;
-  const SEGMENT_MAX_FRAGMENTS = 80;
+  const SEGMENT_WINDOW_MS = 18000;
+  const SEGMENT_MAX_FRAGMENTS = 55;
   const SEGMENT_MIN_SILENCE_TRIM_MS = 600;
-  const SEGMENT_LOOKAHEAD_MS = 60000;
+  const SEGMENT_DEAD_AIR_SPLIT_MS = 2500;
+  const SEGMENT_LOOKAHEAD_MS = 45000;
+  const MAX_CONCURRENT_SEGMENT_WINDOWS = 2;
   const TRANSLATE_LOOKAHEAD_MS = 30000;
-  const SEGMENT_GRACE_MS = 1200;
-  const IMMINENT_FALLBACK_WINDOW_MS = 4000;
-  const IMMINENT_FALLBACK_MAX_CUES = 2;
   const SEGMENT_MEM_CACHE_LIMIT = 240;
   const TRANSIENT_CUE_RETRY_MS = 10000;
   const TRANSLATE_BATCH_SIZE = 5;
   const MAX_CONCURRENT_TRANSLATE_BATCHES = 3;
   const TRANSLATE_BATCH_CHARS = 2400;
   const SEEK_SETTLE_MS = 200;
+  const WAIT_FOR_NEARBY_MAX_MS = 8000;
   const SUBTITLE_DISMISS_MS = 4000;
   const SUBTITLE_RETRY_BASE_MS = 2000;
   const YOUTUBE_BOTTOM_CONTROLS_SELECTOR =
@@ -44,6 +44,7 @@
     return {
       enabled: saved?.enabled !== false,
       smart: saved?.smart !== false,
+      waitForNearby: saved?.waitForNearby !== false,
       forceAi: saved?.forceAi === true,
       translationOnly: saved?.translationOnly === true,
       fontSize: Math.max(14, Math.min(36, Number(saved?.fontSize) || 22)),

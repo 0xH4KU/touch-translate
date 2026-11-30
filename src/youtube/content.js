@@ -386,7 +386,8 @@
 
     subtitleView.translation.hidden = isDuplicate;
     subtitleView.source.hidden = translationOnly;
-    subtitleView.captions.hidden = !cue || (translationOnly && !hasTranslation && !isPending);
+    const hideWhileWaiting = Boolean(session.waitingForNearby && !hasTranslation);
+    subtitleView.captions.hidden = !cue || hideWhileWaiting || (translationOnly && !hasTranslation && !isPending);
     subtitleView.host.dataset.paused = String(Boolean(session.video.paused));
     syncStatusPillVisibility(subtitleView);
 
@@ -619,7 +620,9 @@
           GM_setValue(PREFERENCES_KEY, preferences);
           applySubtitlePreferences();
           if (key === "smart" && subtitleSession) resegmentYoutubeSubtitles();
-          else if (key === "forceAi" && subtitleView?.preferences.enabled) restartYoutubeSubtitles();
+          else if (key === "waitForNearby" && !checked && subtitleSession?.waitingForNearby) {
+            releaseNearbyHold(subtitleSession, true);
+          } else if (key === "forceAi" && subtitleView?.preferences.enabled) restartYoutubeSubtitles();
         },
       });
       return sw.row;
@@ -627,6 +630,7 @@
 
     optionsCard.append(
       makeOptionSwitch("Smart segmentation", "smart"),
+      makeOptionSwitch("Wait for nearby captions", "waitForNearby"),
       makeOptionSwitch("Force AI translation", "forceAi"),
     );
 

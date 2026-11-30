@@ -3,10 +3,13 @@
     Object.assign(globalThis.__TOUCH_YOUTUBE_TRANSLATE_TEST__, {
       parseYoutubeCaptions, parseYoutubeCaptionTrack, detectYoutubeCaptionFormat,
       parseScrollingAsrEvents, optimizeSubtitles, postProcessAiCues, buildYoutubeCues,
-      formatFragmentsForAi, hasTimingCoverageGap,
-      reconcileSegmentedCues, requestAiSegmentation, segmentationCacheKey,
+      fragmentSpeechGap, buildCharTimeline, alignSegmentedCues,
+      reconstructWindowCuesFromTimestamps, formatFragmentsForAi,
+      reconcileSegmentedCues, requestAiSegmentAndTranslate, requestAiSegmentation,
+      segmentationCacheKey, windowTranslationCacheKey,
       buildSegmentWindows, findNextSegmentationWindow, findNextSegmentationChunk,
-      spliceSegmentedCues, clearSessionCaches, isCueBlockedBySegmentation,
+      spliceSegmentedCues, clearSessionCaches,
+      needsNearbyCaption, holdPlaybackForNearby, releaseNearbyHold,
       requestSubtitleTranslation, parseSubtitleTranslations,
       subtitleCueCacheKey, mergeBilingualCaptions, joinCaptionText, normalizeCaptionText,
       youtubeRouteInfo, youtubeVideoId, selectYoutubeTrack, selectTargetYoutubeTrack,
@@ -24,7 +27,7 @@
       setSession: (session) => {
         clearTimeout(subtitleSession?.retryTimer);
         clearTimeout(subtitleSession?.seekTimer);
-        clearTimeout(subtitleSession?.graceTimer);
+        clearTimeout(subtitleSession?.waitTimer);
         clearTimeout(subtitleSession?.transientRetryTimer);
         clearTimeout(subtitleSession?.renderTimer);
         subtitleSession = session;

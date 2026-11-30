@@ -5,12 +5,27 @@
     "meanwhile", "nevertheless", "nonetheless", "now", "okay", "or",
     "otherwise", "perhaps", "personally", "probably", "right", "since",
     "so", "suddenly", "then", "therefore", "though", "thus", "unless",
-    "until", "well", "while",
+    "until", "well", "when", "whenever", "where", "whereas", "which",
+    "while", "who",
   ]);
+  const SYNTACTIC_HANGER_EN_WORDS = new Set([
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "by",
+    "from", "into", "about", "as", "than", "that", "which", "who", "whose",
+    "and", "or", "nor", "is", "am", "are", "was", "were", "be", "been",
+    "have", "has", "had", "do", "does", "did", "will", "would", "shall",
+    "should", "can", "could", "may", "might", "must", "i", "you", "he",
+    "she", "it", "we", "they", "my", "your", "his", "her", "its", "our",
+    "their", "this", "these", "those", "not", "very", "too", "more", "most",
+  ]);
+  const CJK_HANGER_END_RE = /(?:[はがをにへでとのもやっ]|って|レベル|第|約|超)$/u;
+  const CJK_CLAUSE_END_RE =
+    /(?:ました|でした|ません|でしょう|だろう|ます|です|だろ|らん|ない|かな|っけ|よね|けど|けれど|から|ので|[ねよわぞぜ])$/u;
   const SUBTITLE_SIGN_RE = /^[[(♪]|^-\s|^>>/;
   const SENTENCE_BREAK_RE = /[,.。?？！!；;…؟۔\n]["'’”)]?$/u;
   const SENTENCE_END_HARD_RE = /[.?!。？！…]["'’”)]?$/u;
+  const CLAUSE_PUNCT_END_RE = /[,;:，；：、]["'’”)]?$/u;
   const PUNCT_ONLY_RE = /^[,.!?;:，。！？；：、…)'’"”\]}]+$/u;
+  const COMMON_EN_ABBREV_RE = /\b(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|eg|ie|e\.g|i\.e)\.$/i;
   const MUSIC_NOTES_ONLY_RE = /[♪♫🎵🎶]/gu;
   const UNSPACED_SCRIPT_END_RE =
     /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]$/u;
@@ -52,6 +67,99 @@
     const parts = String(text || "").trim().split(/\s+/);
     const word = (first ? parts[0] : parts.at(-1)) || "";
     return word.toLowerCase().replace(/^["'‘“(]+|[,.;:!?'"”)]+$/g, "");
+  }
+
+  function isSyntacticHanger(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed || SENTENCE_END_HARD_RE.test(trimmed) || CLAUSE_PUNCT_END_RE.test(trimmed)) {
+      return false;
+    }
+    if (CJK_HANGER_END_RE.test(trimmed)) return true;
+    const lastWord = cleanEdgeWord(trimmed, false);
+    return Boolean(lastWord && SYNTACTIC_HANGER_EN_WORDS.has(lastWord));
+  }
+
+  function isClauseBoundaryPair(leftText, rightText) {
+    const left = String(leftText || "").trim();
+    const right = String(rightText || "").trim();
+    if (!left || !right) return false;
+    if (CJK_CLAUSE_END_RE.test(left)) return true;
+    const nextWord = cleanEdgeWord(right, true);
+    return Boolean(nextWord && SUBTITLE_PAUSE_WORDS.has(nextWord));
+  }
+
+  function estimatePieceSpeechMs(content, isCJK) {
+    const wordCount = subtitleTextLength(content, false);
+    const charCount = subtitleTextLength(content, true);
+    if (isCJK) {
+      return Math.min(4800, Math.max(200, charCount * 160 + 80));
+    }
+    return Math.min(4800, Math.max(240, wordCount * 280 + Math.min(300, String(content || "").length * 25)));
+  }
+
+  function fragmentSpeechGap(prev, next) {
+    if (!prev || !next) return 0;
+    const prevEnd = Number.isFinite(prev.speechEnd) ? prev.speechEnd : prev.end;
+    return next.start - prevEnd;
+  }
+
+  function splitCoarseInternalSentences(fragments) {
+    if (!Array.isArray(fragments) || !fragments.length) return [];
+    const out = [];
+    for (const frag of fragments) {
+      const text = String(frag?.text || "").trim();
+      if (!frag?.coarse || text.length < 12 || !/[.!?。！？…]/.test(text)) {
+        out.push(frag);
+        continue;
+      }
+      const parts = [];
+      let startPos = 0;
+      const re = /([。！？…]+["'’”」』）】)]*|[?!]+["'’”)]*(?=\s|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])|\.(?=["'’”)]*\s+[A-Z\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])["'’”)]*)/gu;
+      let match;
+      while ((match = re.exec(text)) !== null) {
+        const endPos = match.index + match[0].length;
+        const candidate = text.slice(startPos, endPos).trim();
+        const remaining = text.slice(endPos).trim();
+        if (!candidate || !remaining) continue;
+        if (match[0].startsWith(".") && (COMMON_EN_ABBREV_RE.test(candidate) || /\d\.$/.test(candidate))) {
+          continue;
+        }
+        parts.push(candidate);
+        startPos = endPos;
+      }
+      const tail = text.slice(startPos).trim();
+      if (tail) parts.push(tail);
+      if (parts.length <= 1) {
+        out.push(frag);
+        continue;
+      }
+      const totalSpan = Math.max(1, frag.end - frag.start);
+      const weights = parts.map((p) => Math.max(1, comparableText(p).length || p.length));
+      const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+      let cursor = frag.start;
+      let accWeight = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const isLast = i === parts.length - 1;
+        accWeight += weights[i];
+        const partStart = cursor;
+        const rawEnd = isLast
+          ? frag.end
+          : frag.start + Math.round((totalSpan * accWeight) / totalWeight);
+        const maxEnd = frag.end - (parts.length - 1 - i);
+        const partEnd = isLast ? frag.end : Math.max(partStart + 1, Math.min(maxEnd, rawEnd));
+        cursor = partEnd;
+        const piece = withCueFlag(
+          { start: partStart, end: partEnd, text: parts[i] },
+          "speakerChange",
+          i === 0 && Boolean(frag.speakerChange),
+        );
+        if (isLast && Number.isFinite(frag.speechEnd)) {
+          withCueFlag(piece, "speechEnd", Math.max(partStart + 1, Math.min(partEnd, frag.speechEnd)));
+        }
+        out.push(piece);
+      }
+    }
+    return out;
   }
 
   function normalizeCaptionText(value, automatic = true) {
@@ -272,20 +380,48 @@
           last.text = joinCaptionText([last, item]);
         }
         last.end = Math.max(last.end, item.end);
+        if (Number.isFinite(last.speechEnd) || Number.isFinite(item.speechEnd)) {
+          const mergedSpeechEnd = Math.min(
+            last.end,
+            Math.max(last.speechEnd || last.end, item.speechEnd || item.end),
+          );
+          withCueFlag(last, "speechEnd", mergedSpeechEnd);
+        }
         withCueFlag(last, "speakerChange", last.speakerChange || item.speakerChange);
+        withCueFlag(last, "coarse", Boolean(last.coarse && item.coarse));
       } else if (last && item.start < last.end && item.text.startsWith(`${last.text} `)) {
         const remainder = item.text.slice(last.text.length).trim();
         last.end = Math.min(last.end, item.start);
+        if (Number.isFinite(last.speechEnd) && last.speechEnd > last.end) {
+          withCueFlag(last, "speechEnd", last.end);
+        }
         if (remainder) {
-          combined.push(withCueFlag({ start: item.start, end: item.end, text: remainder }, "speakerChange", item.speakerChange));
+          const nextItem = withCueFlag(
+            { start: item.start, end: item.end, text: remainder },
+            "speakerChange",
+            item.speakerChange,
+          );
+          if (Number.isFinite(item.speechEnd)) withCueFlag(nextItem, "speechEnd", item.speechEnd);
+          if (item.coarse) withCueFlag(nextItem, "coarse", true);
+          combined.push(nextItem);
         }
       } else {
-        combined.push(withCueFlag({ start: item.start, end: item.end, text: item.text }, "speakerChange", item.speakerChange));
+        const nextItem = withCueFlag(
+          { start: item.start, end: item.end, text: item.text },
+          "speakerChange",
+          item.speakerChange,
+        );
+        if (Number.isFinite(item.speechEnd)) withCueFlag(nextItem, "speechEnd", item.speechEnd);
+        if (item.coarse) withCueFlag(nextItem, "coarse", true);
+        combined.push(nextItem);
       }
     }
     for (let i = 0; i < combined.length - 1; i++) {
       if (combined[i].end > combined[i + 1].start) {
         combined[i].end = combined[i + 1].start;
+        if (Number.isFinite(combined[i].speechEnd) && combined[i].speechEnd > combined[i].end) {
+          withCueFlag(combined[i], "speechEnd", combined[i].end);
+        }
       }
     }
     return combined.filter((item) => item.end > item.start);
@@ -489,11 +625,14 @@
         if (!content) return;
         const start = event.tStartMs + piece.offset;
         const isLastPiece = index === pieces.length - 1;
+        const contentIsCjk = isCjkSubtitleLanguage(language, content);
+        const isCoarsePiece = !eventHasWordOffsets && pieces.length === 1 && (automatic || format === "scrolling-asr");
         let end;
+        let speechEnd;
         if (!isLastPiece) {
           end = event.tStartMs + pieces[index + 1].offset;
+          speechEnd = end;
         } else if (format === "scrolling-asr") {
-          const contentIsCjk = isCjkSubtitleLanguage(language, content);
           const wordCount = subtitleTextLength(content, false);
           const charCount = subtitleTextLength(content, true);
           const isShortPiece = contentIsCjk ? charCount <= 6 : wordCount <= 2;
@@ -516,6 +655,15 @@
             capEnd = Math.min(capEnd, nextSpokenStart);
           }
           end = Math.max(start + 1, capEnd);
+          // Only estimate tight acoustic speechEnd on short word-timed trailing pieces
+          // whose scrolling-asr dDurationMs was inflated; never shrink multi-word line chunks.
+          if (isShortPiece && isWordOffsetPiece) {
+            let speechCap = Math.min(end, start + estimatePieceSpeechMs(content, contentIsCjk));
+            if (nextAppendStart !== null && nextAppendStart > start + 180) {
+              speechCap = Math.min(speechCap, nextAppendStart);
+            }
+            speechEnd = Math.max(start + 1, speechCap);
+          }
         } else {
           end = Math.max(start + 1, eventRawEnd);
         }
@@ -524,16 +672,24 @@
           const prev = fragments.at(-1);
           prev.text += content;
           prev.end = Math.max(prev.end, end);
+          if (Number.isFinite(speechEnd)) {
+            withCueFlag(prev, "speechEnd", Math.min(prev.end, Math.max(prev.speechEnd || prev.start + 1, speechEnd)));
+          }
           return;
         }
         const key = `${start}\u0000${content}`;
         if (seen.has(key)) {
           const existing = seen.get(key);
           existing.end = Math.max(existing.end, end);
+          if (Number.isFinite(speechEnd)) {
+            withCueFlag(existing, "speechEnd", Math.min(existing.end, Math.max(existing.speechEnd || existing.start + 1, speechEnd)));
+          }
           withCueFlag(existing, "speakerChange", existing.speakerChange || speakerChange);
           return;
         }
         const fragment = withCueFlag({ start, end, text: content }, "speakerChange", speakerChange);
+        if (Number.isFinite(speechEnd)) withCueFlag(fragment, "speechEnd", speechEnd);
+        if (isCoarsePiece) withCueFlag(fragment, "coarse", true);
         seen.set(key, fragment);
         fragments.push(fragment);
         if (fragments.length > CAPTION_MAX_FRAGMENTS) {
@@ -542,7 +698,10 @@
       });
     }
 
-    const valid = combineCaptionItems(fragments);
+    const combinedValid = combineCaptionItems(fragments);
+    const valid = automatic || format === "scrolling-asr"
+      ? splitCoarseInternalSentences(combinedValid)
+      : combinedValid;
     if (!valid.length) throw new Error("This video has no usable captions.");
     const scrolling =
       format === "scrolling-asr" ? parseScrollingAsrEvents(filteredEvents, language) : [];
@@ -564,82 +723,112 @@
     const sample = fragments.slice(0, 10).map((f) => f.text).join(" ");
     const isCJK = isCjkSubtitleLanguage(language, sample);
     const maxLength = isCJK ? MAX_CUE_CHARS_CJK : MAX_CUE_WORDS;
+    const softPauseMinLen = isCJK ? 8 : 5;
+    const clauseWordMinLen = isCJK ? 10 : 7;
 
-    const groupPass = (usePauseWords) => {
-      const grouped = [];
-      let buffer = [];
-      let bufferLen = 0;
+    const grouped = [];
+    let buffer = [];
+    let bufferLen = 0;
 
-      const flush = () => {
-        if (!buffer.length) return;
-        grouped.push(
-          withCueFlag(
-            {
-              start: buffer[0].start,
-              end: buffer.at(-1).end,
-              text: joinCaptionText(buffer),
-            },
-            "speakerChange",
-            buffer[0].speakerChange,
-          ),
-        );
+    const flush = (items = buffer) => {
+      if (!items.length) return;
+      const last = items.at(-1);
+      const cue = withCueFlag(
+        {
+          start: items[0].start,
+          end: last.end,
+          text: joinCaptionText(items),
+        },
+        "speakerChange",
+        items[0].speakerChange,
+      );
+      if (Number.isFinite(last.speechEnd)) withCueFlag(cue, "speechEnd", last.speechEnd);
+      grouped.push(cue);
+      if (items === buffer) {
         buffer = [];
         bufferLen = 0;
-      };
-
-      for (const frag of fragments) {
-        const text = String(frag?.text || "").trim();
-        if (!text) continue;
-        const fragLen = subtitleTextLength(text, isCJK);
-        const prev = buffer.at(-1);
-        if (prev) {
-          const breakNow =
-            frag.speakerChange ||
-            SENTENCE_BREAK_RE.test(prev.text) ||
-            frag.start - prev.end > PAUSE_TIMEOUT_MS ||
-            bufferLen + fragLen > maxLength ||
-            SUBTITLE_SIGN_RE.test(text) ||
-            (usePauseWords && buffer.length > 1 && SUBTITLE_PAUSE_WORDS.has(cleanEdgeWord(text, true)));
-          if (breakNow) flush();
-        }
-        buffer.push(withCueFlag({ start: frag.start, end: frag.end, text }, "speakerChange", frag.speakerChange));
-        bufferLen += fragLen;
       }
-      flush();
-      return grouped;
     };
 
-    let grouped = groupPass(false);
-    const longCount = grouped.filter((c) => c.text.length > 250).length;
-    if (grouped.length > 0 && longCount / grouped.length > 0.2) {
-      grouped = groupPass(true);
+    for (const frag of fragments) {
+      const text = String(frag?.text || "").trim();
+      if (!text) continue;
+      const fragLen = subtitleTextLength(text, isCJK);
+      const prev = buffer.at(-1);
+      if (prev) {
+        const gap = fragmentSpeechGap(prev, frag);
+        const hardBreak =
+          frag.speakerChange ||
+          SUBTITLE_SIGN_RE.test(text) ||
+          SENTENCE_END_HARD_RE.test(prev.text) ||
+          gap > PAUSE_TIMEOUT_MS;
+        const softBreak =
+          bufferLen >= softPauseMinLen &&
+          (gap >= 480 || CLAUSE_PUNCT_END_RE.test(prev.text));
+        const clauseBreak =
+          bufferLen >= clauseWordMinLen && isClauseBoundaryPair(prev.text, text);
+        if (hardBreak || softBreak || clauseBreak) {
+          flush();
+        } else if (bufferLen + fragLen > maxLength) {
+          // Avoid leaving a trailing syntactic hanger when hitting the length cap.
+          let cut = buffer.length;
+          while (cut > 1 && buffer.length - cut < 2 && isSyntacticHanger(buffer[cut - 1].text)) {
+            cut -= 1;
+          }
+          if (cut < buffer.length) {
+            const prefix = buffer.slice(0, cut);
+            const carry = buffer.slice(cut);
+            flush(prefix);
+            buffer = carry;
+            bufferLen = carry.reduce((sum, item) => sum + subtitleTextLength(item.text, isCJK), 0);
+          } else {
+            flush();
+          }
+        }
+      }
+      const copy = withCueFlag({ start: frag.start, end: frag.end, text }, "speakerChange", frag.speakerChange);
+      if (Number.isFinite(frag.speechEnd)) withCueFlag(copy, "speechEnd", frag.speechEnd);
+      buffer.push(copy);
+      bufferLen += fragLen;
     }
+    flush();
 
     if (grouped.length <= 1) return grouped;
 
-    const minTarget = isCJK ? 15 : 11;
+    const minTarget = isCJK ? 8 : 4;
     const maxTarget = isCJK ? 25 : 15;
-    const hardPunctMax = isCJK ? 20 : 12;
-    const keepBoundary = (left, right, combinedLen) =>
-      right.start - left.end > PAUSE_TIMEOUT_MS ||
-      SUBTITLE_SIGN_RE.test(right.text) ||
-      Boolean(right.speakerChange) ||
-      (SENTENCE_END_HARD_RE.test(left.text) && combinedLen > hardPunctMax);
+    const briefHardPunctMax = isCJK ? 20 : 12;
+    const isMicroCue = (cue, len) =>
+      cue.end - cue.start < MIN_STANDALONE_CUE_MS || len <= (isCJK ? 4 : 2);
+    const keepBoundary = (left, right, leftLen, rightLen, combinedLen) => {
+      const gap = fragmentSpeechGap(left, right);
+      if (gap > PAUSE_TIMEOUT_MS) return true;
+      if (gap >= 480 && !isMicroCue(left, leftLen) && !isMicroCue(right, rightLen)) return true;
+      if (SUBTITLE_SIGN_RE.test(right.text) || Boolean(right.speakerChange)) return true;
+      if (SENTENCE_END_HARD_RE.test(left.text)) {
+        const allowBriefJoin = (isMicroCue(left, leftLen) || isMicroCue(right, rightLen)) &&
+          combinedLen <= briefHardPunctMax;
+        return !allowBriefJoin;
+      }
+      return false;
+    };
 
     const rebalanced = [];
     for (let i = 0; i < grouped.length; i++) {
       let cur = withCueFlag({ ...grouped[i] }, "speakerChange", grouped[i].speakerChange);
+      if (Number.isFinite(grouped[i].speechEnd)) withCueFlag(cur, "speechEnd", grouped[i].speechEnd);
       let curLen = subtitleTextLength(cur.text, isCJK);
       while (curLen < minTarget && i + 1 < grouped.length) {
         const next = grouped[i + 1];
         const nextLen = subtitleTextLength(next.text, isCJK);
         const combinedLen = curLen + nextLen;
-        if (combinedLen > maxTarget || keepBoundary(cur, next, combinedLen)) break;
+        if (combinedLen > maxTarget || keepBoundary(cur, next, curLen, nextLen, combinedLen)) break;
         cur = withCueFlag(
           { start: cur.start, end: next.end, text: joinCaptionText([cur, next]) },
           "speakerChange",
           cur.speakerChange,
         );
+        if (Number.isFinite(next.speechEnd)) withCueFlag(cur, "speechEnd", next.speechEnd);
         curLen = combinedLen;
         i += 1;
       }
@@ -653,16 +842,25 @@
       const prev = rebalanced[i - 1];
       const prevLen = subtitleTextLength(prev.text, isCJK);
       const combinedLen = prevLen + curLen;
-      if (combinedLen > maxTarget || keepBoundary(prev, cur, combinedLen)) continue;
-      rebalanced[i - 1] = withCueFlag(
+      if (combinedLen > maxTarget || keepBoundary(prev, cur, prevLen, curLen, combinedLen)) continue;
+      const merged = withCueFlag(
         { start: prev.start, end: cur.end, text: joinCaptionText([prev, cur]) },
         "speakerChange",
         prev.speakerChange,
       );
+      if (Number.isFinite(cur.speechEnd)) withCueFlag(merged, "speechEnd", cur.speechEnd);
+      rebalanced[i - 1] = merged;
       rebalanced.splice(i, 1);
     }
 
     return rebalanced;
+  }
+
+  function mergeOptionalTranslations(left, right) {
+    const a = typeof left?.translation === "string" ? left.translation.trim() : "";
+    const b = typeof right?.translation === "string" ? right.translation.trim() : "";
+    if (a && b) return joinCaptionText([{ text: a }, { text: b }]);
+    return a || b || "";
   }
 
   function postProcessAiCues(cues, language = "") {
@@ -673,7 +871,13 @@
       const end = Number(cue?.end);
       const text = normalizeCaptionText(cue?.text ?? "", false);
       if (!text || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
-      cleaned.push(withCueFlag({ start, end, text }, "speakerChange", Boolean(cue?.speakerChange)));
+      const entry = { start, end, text };
+      if (typeof cue?.translation === "string" && cue.translation.trim()) {
+        entry.translation = normalizeCaptionText(cue.translation, false);
+        entry.done = cue.done !== false;
+        entry.failed = false;
+      }
+      cleaned.push(withCueFlag(entry, "speakerChange", Boolean(cue?.speakerChange)));
     }
     if (!cleaned.length) return [];
 
@@ -707,6 +911,17 @@
         crossesPunct: SENTENCE_END_HARD_RE.test(left.text),
         gap,
       };
+    };
+
+    const mergePair = (left, right, mergedText) => {
+      const merged = { start: left.start, end: right.end, text: mergedText };
+      const mergedTr = mergeOptionalTranslations(left, right);
+      if (mergedTr) {
+        merged.translation = mergedTr;
+        merged.done = Boolean((left.done || !left.translation) && (right.done || !right.translation));
+        merged.failed = false;
+      }
+      return withCueFlag(merged, "speakerChange", left.speakerChange);
     };
 
     let i = 0;
@@ -746,20 +961,10 @@
       }
 
       if (pickLeft) {
-        const prev = list[i - 1];
-        list[i - 1] = withCueFlag(
-          { start: prev.start, end: cur.end, text: leftOpt.text },
-          "speakerChange",
-          prev.speakerChange,
-        );
+        list[i - 1] = mergePair(list[i - 1], cur, leftOpt.text);
         list.splice(i, 1);
       } else {
-        const next = list[i + 1];
-        list[i] = withCueFlag(
-          { start: cur.start, end: next.end, text: rightOpt.text },
-          "speakerChange",
-          cur.speakerChange,
-        );
+        list[i] = mergePair(cur, list[i + 1], rightOpt.text);
         list.splice(i + 1, 1);
       }
     }
@@ -777,23 +982,38 @@
 
   function formatFragmentsForAi(windowFragments, contextBefore = [], contextAfter = []) {
     const frags = Array.isArray(windowFragments) ? windowFragments : [];
-    const lines = [];
+    const blocks = [];
+    let current = [];
+    const flushCurrent = () => {
+      if (!current.length) return;
+      const prefix = current[0].speakerChange ? "[SPK] " : "";
+      blocks.push(`${prefix}${joinCaptionText(current)}`);
+      current = [];
+    };
     for (let i = 0; i < frags.length; i++) {
       const frag = frags[i];
-      if (i > 0) {
-        const gap = Math.round(frag.start - frags[i - 1].end);
-        if (gap > PAUSE_TIMEOUT_MS) lines.push(`[PAUSE ${gap}ms]`);
+      const text = normalizeText(frag?.text || "");
+      if (!text) continue;
+      if (current.length) {
+        const gap = Math.round(frags[i].start - frags[i - 1].end);
+        if (gap > 1500) {
+          flushCurrent();
+          blocks.push(`[PAUSE ${gap}ms]`);
+        } else if (frag?.speakerChange) {
+          flushCurrent();
+        }
       }
-      const spk = frag?.speakerChange ? "[SPK] " : "";
-      lines.push(`${i}: ${spk}${normalizeText(frag?.text || "")}`);
+      current.push({ text, speakerChange: Boolean(frag?.speakerChange) });
     }
+    flushCurrent();
+
     const sections = [];
     const beforeText = formatContextText(contextBefore);
     if (beforeText) {
       sections.push(`BEFORE (read-only context, do NOT include in output):\n${beforeText}`);
     }
-    if (frags.length) {
-      sections.push(`FRAGMENTS (cover indices 0 to ${frags.length - 1} in order):\n${lines.join("\n")}`);
+    if (blocks.length) {
+      sections.push(`TRANSCRIPT:\n${blocks.join("\n")}`);
     }
     const afterText = formatContextText(contextAfter);
     if (afterText) {
@@ -802,67 +1022,265 @@
     return sections.join("\n\n");
   }
 
-  function hasTimingCoverageGap(sourceFragments, segmentedCues, maxGapMs = 2000) {
-    if (!Array.isArray(sourceFragments) || !sourceFragments.length) return false;
-    const srcIntervals = sourceFragments
-      .filter((f) => Number.isFinite(f?.start) && Number.isFinite(f?.end) && f.end > f.start)
-      .map((f) => ({ start: f.start, end: f.end }))
-      .sort((a, b) => a.start - b.start);
-    if (!srcIntervals.length) return false;
-    if (!Array.isArray(segmentedCues) || !segmentedCues.length) return true;
-
-    const mergedSource = [{ ...srcIntervals[0] }];
-    for (let i = 1; i < srcIntervals.length; i++) {
-      const cur = srcIntervals[i];
-      const prev = mergedSource.at(-1);
-      if (cur.start - prev.end <= 500) prev.end = Math.max(prev.end, cur.end);
-      else mergedSource.push({ ...cur });
-    }
-
-    const outIntervals = segmentedCues
-      .filter((c) => Number.isFinite(c?.start) && Number.isFinite(c?.end) && c.end > c.start)
-      .map((c) => ({ start: c.start, end: c.end }))
-      .sort((a, b) => a.start - b.start);
-    if (!outIntervals.length) return true;
-
-    const mergedOut = [{ ...outIntervals[0] }];
-    for (let i = 1; i < outIntervals.length; i++) {
-      const cur = outIntervals[i];
-      const prev = mergedOut.at(-1);
-      if (cur.start <= prev.end) prev.end = Math.max(prev.end, cur.end);
-      else mergedOut.push({ ...cur });
-    }
-
-    for (const span of mergedSource) {
-      let cursor = span.start;
-      for (const cov of mergedOut) {
-        if (cov.end <= cursor) continue;
-        if (cov.start >= span.end) break;
-        if (cov.start - cursor > maxGapMs) return true;
-        cursor = Math.max(cursor, Math.min(span.end, cov.end));
-        if (cursor >= span.end) break;
+  function buildCharTimeline(windowFragments) {
+    const chars = [];
+    const entries = [];
+    const fragRanges = [];
+    for (let fragIdx = 0; fragIdx < windowFragments.length; fragIdx++) {
+      const frag = windowFragments[fragIdx];
+      const fChars = Array.from(comparableText(frag?.text || ""));
+      const charStart = chars.length;
+      if (fChars.length > 0 && Number.isFinite(frag?.start) && Number.isFinite(frag?.end) && frag.end > frag.start) {
+        const span = frag.end - frag.start;
+        for (let j = 0; j < fChars.length; j++) {
+          const isFirst = j === 0;
+          const isLast = j === fChars.length - 1;
+          const cStart = isFirst ? frag.start : frag.start + Math.round((span * j) / fChars.length);
+          const rawEnd = isLast ? frag.end : frag.start + Math.round((span * (j + 1)) / fChars.length);
+          const cEnd = isLast ? frag.end : Math.min(frag.end, Math.max(cStart + 1, rawEnd));
+          chars.push(fChars[j]);
+          entries.push({ start: cStart, end: cEnd, fragIdx });
+        }
       }
-      if (span.end - cursor > maxGapMs) return true;
+      fragRanges.push({ charStart, charEnd: chars.length });
     }
-    return false;
+    return { chars, entries, fragRanges };
   }
 
-  function commonPrefixLength(a, b) {
-    const limit = Math.min(a.length, b.length);
-    let i = 0;
-    while (i < limit && a[i] === b[i]) i += 1;
-    return i;
+  function alignCharSequences(sourceChars, targetChars) {
+    const M = sourceChars.length;
+    const K = targetChars.length;
+    if (M === K && sourceChars.every((ch, idx) => ch === targetChars[idx])) {
+      const tToS = new Int32Array(K + 1);
+      for (let j = 0; j <= K; j++) tToS[j] = j;
+      return { tToS, matches: M };
+    }
+
+    const useBanded = M * K > 500000;
+    const band = useBanded ? Math.max(64, Math.abs(M - K) + 64) : Math.max(M, K) + 1;
+    const width = useBanded ? band * 2 + 1 : K + 1;
+    const NEG_INF = -1000000000;
+    const prevRow = new Int32Array(width);
+    const curRow = new Int32Array(width);
+    const dir = new Uint8Array((M + 1) * width);
+
+    const colToIdx = (i, j) => (useBanded ? j - i + band : j);
+    const inBand = (i, j) => {
+      if (j < 0 || j > K) return false;
+      return !useBanded || Math.abs(j - i) <= band;
+    };
+
+    prevRow.fill(NEG_INF);
+    for (let j = 0; j <= K; j++) {
+      if (!inBand(0, j)) continue;
+      const idx = colToIdx(0, j);
+      prevRow[idx] = -j;
+      if (j > 0) dir[idx] = 3;
+    }
+
+    for (let i = 1; i <= M; i++) {
+      curRow.fill(NEG_INF);
+      const jMin = useBanded ? Math.max(0, i - band) : 0;
+      const jMax = useBanded ? Math.min(K, i + band) : K;
+      const rowOffset = i * width;
+      for (let j = jMin; j <= jMax; j++) {
+        const idx = colToIdx(i, j);
+        let best = NEG_INF;
+        let move = 2;
+        if (inBand(i - 1, j)) {
+          const up = prevRow[colToIdx(i - 1, j)] - 1;
+          if (up > best) {
+            best = up;
+            move = 2;
+          }
+        }
+        if (j > 0 && inBand(i, j - 1)) {
+          const left = curRow[colToIdx(i, j - 1)] - 1;
+          if (left > best) {
+            best = left;
+            move = 3;
+          }
+        }
+        if (j > 0 && inBand(i - 1, j - 1)) {
+          const diag =
+            prevRow[colToIdx(i - 1, j - 1)] + (sourceChars[i - 1] === targetChars[j - 1] ? 2 : -1);
+          if (diag >= best) {
+            best = diag;
+            move = 1;
+          }
+        }
+        curRow[idx] = best;
+        dir[rowOffset + idx] = move;
+      }
+      prevRow.set(curRow);
+    }
+
+    const tToS = new Int32Array(K + 1);
+    tToS[0] = 0;
+    tToS[K] = M;
+    let i = M;
+    let j = K;
+    let matches = 0;
+    while (i > 0 || j > 0) {
+      const move = inBand(i, j) ? dir[i * width + colToIdx(i, j)] : i > j ? 2 : 3;
+      if (move === 1 && i > 0 && j > 0) {
+        if (sourceChars[i - 1] === targetChars[j - 1]) matches += 1;
+        i -= 1;
+        j -= 1;
+        tToS[j] = i;
+      } else if (move === 2 && i > 0) {
+        i -= 1;
+        if (j < K) tToS[j] = i;
+      } else if (j > 0) {
+        j -= 1;
+        tToS[j] = i;
+      } else {
+        i -= 1;
+      }
+    }
+    tToS[0] = 0;
+    tToS[K] = M;
+    return { tToS, matches };
   }
 
-  function commonSuffixLength(a, b) {
-    const limit = Math.min(a.length, b.length);
-    let i = 0;
-    while (i < limit && a[a.length - 1 - i] === b[b.length - 1 - i]) i += 1;
-    return i;
-  }
-
-  function reconcileSegmentedCues(content, windowFragments, language = "") {
+  function alignSegmentedCues(windowFragments, rawItems, language = "", options = {}) {
     if (!Array.isArray(windowFragments) || !windowFragments.length) return [];
+    const requireTranslation = Boolean(options?.requireTranslation);
+    const rawDiagnostic = options?.rawText || "";
+    const normalized = [];
+    for (const item of rawItems || []) {
+      const src = normalizeCaptionText(
+        typeof item === "string" ? item : item?.src ?? item?.t ?? item?.text ?? "",
+        false,
+      );
+      const tr =
+        typeof item === "object" && item !== null
+          ? normalizeCaptionText(item?.tr ?? item?.translation ?? "", false)
+          : "";
+      if (!src) {
+        throw responseFormatError("AI segmentation cue is missing source text.", rawDiagnostic);
+      }
+      if (requireTranslation && !tr) {
+        throw responseFormatError("AI segment-and-translate cue is missing translation text.", rawDiagnostic);
+      }
+      normalized.push({ src, tr, chars: Array.from(comparableText(src)) });
+    }
+    if (!normalized.length) {
+      throw responseFormatError("The AI segmentation response contained no cues.", rawDiagnostic);
+    }
+
+    const timeline = buildCharTimeline(windowFragments);
+    const M = timeline.chars.length;
+    const winStart = windowFragments[0].start;
+    const winEnd = windowFragments.at(-1).end;
+
+    if (M === 0) {
+      const span = Math.max(1, winEnd - winStart);
+      let cursor = winStart;
+      const fallbackMapped = normalized.map((item, idx) => {
+        const isLast = idx === normalized.length - 1;
+        const nextEnd = isLast
+          ? winEnd
+          : Math.min(winEnd, Math.max(cursor + 1, winStart + Math.round((span * (idx + 1)) / normalized.length)));
+        const cue = { start: cursor, end: nextEnd, text: item.src };
+        if (item.tr) {
+          cue.translation = item.tr;
+          cue.done = true;
+          cue.failed = false;
+        }
+        cursor = nextEnd;
+        return cue;
+      });
+      return postProcessAiCues(fallbackMapped, language);
+    }
+
+    const targetChars = [];
+    const cuts = [0];
+    for (const item of normalized) {
+      for (const ch of item.chars) targetChars.push(ch);
+      cuts.push(targetChars.length);
+    }
+    const K = targetChars.length;
+    if (K === 0) {
+      throw responseFormatError("Segmented cues contained no comparable characters.", rawDiagnostic);
+    }
+    if (M >= 10 && (K < M * 0.55 || K > M * 1.65)) {
+      throw responseFormatError("Segmented cues diverged significantly from source length.", rawDiagnostic);
+    }
+
+    const { tToS, matches } = alignCharSequences(timeline.chars, targetChars);
+    if (M >= 10 && matches / Math.max(M, K) < 0.55) {
+      throw responseFormatError("Segmented cues did not match the source transcript.", rawDiagnostic);
+    }
+
+    const fragBoundaries = new Set([0, M]);
+    for (const range of timeline.fragRanges) {
+      fragBoundaries.add(range.charStart);
+      fragBoundaries.add(range.charEnd);
+    }
+
+    const mappedCuts = new Array(cuts.length).fill(0);
+    mappedCuts[0] = 0;
+    mappedCuts[cuts.length - 1] = M;
+    for (let i = 1; i < cuts.length - 1; i++) {
+      let pos = tToS[cuts[i]];
+      if (!fragBoundaries.has(pos)) {
+        if (pos > mappedCuts[i - 1] && fragBoundaries.has(pos - 1)) pos -= 1;
+        else if (pos + 1 <= M && fragBoundaries.has(pos + 1)) pos += 1;
+      }
+      mappedCuts[i] = Math.max(mappedCuts[i - 1], Math.min(M, pos));
+    }
+
+    const deadAirMs = 2200;
+    const mapped = [];
+    for (let i = 0; i < normalized.length; i++) {
+      let pStart = mappedCuts[i];
+      let pEnd = mappedCuts[i + 1];
+      if (pEnd <= pStart) {
+        if (pStart < M) pEnd = pStart + 1;
+        else if (pStart > 0) pStart = pEnd - 1;
+        else continue;
+      }
+      let fStart = timeline.entries[pStart].fragIdx;
+      let fEnd = timeline.entries[pEnd - 1].fragIdx;
+
+      // Clamp dead-air silence spans (>2.2s) to the dominant side without discarding the window.
+      for (let k = fStart; k < fEnd; k++) {
+        if (windowFragments[k + 1].start - windowFragments[k].end > deadAirMs) {
+          const splitChar = timeline.fragRanges[k].charEnd;
+          const leftCount = Math.max(0, splitChar - pStart);
+          const rightCount = Math.max(0, pEnd - splitChar);
+          if (leftCount >= rightCount && splitChar > pStart) {
+            pEnd = splitChar;
+            fEnd = k;
+            break;
+          } else if (splitChar < pEnd) {
+            pStart = splitChar;
+            fStart = k + 1;
+          }
+        }
+      }
+
+      const start = timeline.entries[pStart].start;
+      const end = timeline.entries[pEnd - 1].end;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      const cue = { start, end, text: normalized[i].src };
+      if (normalized[i].tr) {
+        cue.translation = normalized[i].tr;
+        cue.done = true;
+        cue.failed = false;
+      }
+      mapped.push(withCueFlag(cue, "speakerChange", Boolean(windowFragments[fStart]?.speakerChange)));
+    }
+
+    const processed = postProcessAiCues(mapped, language);
+    if (!processed.length) {
+      throw responseFormatError("AI segmentation produced no valid cues.", rawDiagnostic);
+    }
+    return processed;
+  }
+
+  function parseAiJsonPayload(content) {
     let rawText = String(content || "").trim();
     const thinkMatch = /<\/think>([\s\S]*)/i.exec(rawText);
     if (thinkMatch) rawText = thinkMatch[1].trim();
@@ -873,7 +1291,6 @@
       .replace(/\r?\n?```$/i, "")
       .trim();
     if (!rawText) throw responseFormatError("The AI segmentation output was empty.", rawText);
-
     let json;
     try {
       json = JSON.parse(rawText);
@@ -884,370 +1301,168 @@
     if (!Array.isArray(parsedCues) || !parsedCues.length) {
       throw responseFormatError("The AI segmentation response contained no cues.", rawText);
     }
+    return { parsedCues, rawText };
+  }
 
-    const N = windowFragments.length;
-    const rawEntries = [];
-    for (const item of parsedCues) {
-      const text = normalizeCaptionText(item?.t ?? item?.text ?? "", false);
-      const s = item?.s;
-      const e = item?.e;
-      if (!text || !Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e < s || e >= N) {
-        throw responseFormatError("AI segmentation cue is missing valid s/e/t indices.", rawText);
-      }
-      const prev = rawEntries.at(-1);
-      if (prev && (s < prev.s || e < prev.e)) {
-        throw responseFormatError("AI segmentation cue indices are not monotonic.", rawText);
-      }
-      rawEntries.push({ s, e, text, norm: comparableText(text) });
+  function reconcileSegmentedCues(content, windowFragments, language = "", options = {}) {
+    if (!Array.isArray(windowFragments) || !windowFragments.length) return [];
+    const { parsedCues, rawText } = parseAiJsonPayload(content);
+    return alignSegmentedCues(windowFragments, parsedCues, language, {
+      ...options,
+      rawText,
+    });
+  }
+
+  function reconstructWindowCuesFromTimestamps(windowFragments, cachedSpecs) {
+    if (!Array.isArray(windowFragments) || !windowFragments.length || !Array.isArray(cachedSpecs) || !cachedSpecs.length) {
+      return [];
     }
-
-    const fragNorm = windowFragments.map((f) => comparableText(f.text));
-    const sliceNorm = (s, e) => {
-      let out = "";
-      for (let k = s; k <= e; k++) out += fragNorm[k];
-      return out;
-    };
-    const hasInternalPause = (s, e) => {
-      for (let k = s; k < e; k++) {
-        if (windowFragments[k + 1].start - windowFragments[k].end > PAUSE_TIMEOUT_MS) return true;
-      }
-      return false;
-    };
-    const hasInternalSpeakerChange = (s, e) => {
-      for (let k = s + 1; k <= e; k++) {
-        if (windowFragments[k].speakerChange) return true;
-      }
-      return false;
-    };
-    const scoreRange = (s, e, cueNorm, origS, origE) => {
-      const joined = sliceNorm(s, e);
-      if (!joined || !cueNorm) return -Infinity;
-      const exact = joined === cueNorm ? 1000 : 0;
-      const startMatch = fragNorm[s].length > 0 && cueNorm.startsWith(fragNorm[s]);
-      const endMatch = fragNorm[e].length > 0 && cueNorm.endsWith(fragNorm[e]);
-      const prefix = commonPrefixLength(cueNorm, joined);
-      const suffix = commonSuffixLength(cueNorm, joined);
-      const lenDiff = Math.abs(joined.length - cueNorm.length);
-      const dist = Math.abs(s - origS) + Math.abs(e - origE);
-      return (
-        exact +
-        (startMatch ? 40 : 0) +
-        (endMatch ? 40 : 0) +
-        Math.min(prefix, 16) * 3 +
-        Math.min(suffix, 16) * 3 -
-        lenDiff * 2 -
-        dist
-      );
-    };
-
-    const snapped = [];
-    for (let idx = 0; idx < rawEntries.length; idx++) {
-      const entry = rawEntries[idx];
-      const prev = idx > 0 ? snapped[idx - 1] : null;
-      const nextRaw = idx + 1 < rawEntries.length ? rawEntries[idx + 1] : null;
-      const isSingleSubSplit =
-        entry.s === entry.e &&
-        ((prev && prev.s === entry.s && prev.e === entry.s) ||
-          (nextRaw && nextRaw.s === entry.s && nextRaw.e === entry.s) ||
-          ((!prev || entry.s > prev.e) &&
-            entry.norm.length > 0 &&
-            fragNorm[entry.s].includes(entry.norm) &&
-            entry.norm.length < fragNorm[entry.s].length));
-
-      if (isSingleSubSplit || !entry.norm) {
-        snapped.push({ s: entry.s, e: entry.e, text: entry.text, norm: entry.norm });
-        continue;
-      }
-
-      const origJoined = sliceNorm(entry.s, entry.e);
-      const origValid =
-        (!prev || entry.s > prev.e) &&
-        !hasInternalPause(entry.s, entry.e) &&
-        !hasInternalSpeakerChange(entry.s, entry.e);
-      if (origValid && origJoined === entry.norm) {
-        snapped.push({ s: entry.s, e: entry.e, text: entry.text, norm: entry.norm });
-        continue;
-      }
-
-      const origPrefix = commonPrefixLength(entry.norm, origJoined);
-      const origSuffix = commonSuffixLength(entry.norm, origJoined);
-      const origScore = scoreRange(entry.s, entry.e, entry.norm, entry.s, entry.e);
-      const origLenDiff = Math.abs(origJoined.length - entry.norm.length);
-      let bestS = entry.s;
-      let bestE = entry.e;
-      let bestScore = origValid ? origScore : -Infinity;
-
-      for (let ds = -2; ds <= 2; ds++) {
-        for (let de = -2; de <= 2; de++) {
-          if (ds === 0 && de === 0) continue;
-          const cs = entry.s + ds;
-          const ce = entry.e + de;
-          if (cs < 0 || ce >= N || cs > ce) continue;
-          if (prev && cs <= prev.e) continue;
-          if (hasInternalPause(cs, ce) || hasInternalSpeakerChange(cs, ce)) continue;
-          const cJoined = sliceNorm(cs, ce);
-          const sImproved =
-            cs === entry.s ||
-            (fragNorm[cs].length > 0 && entry.norm.startsWith(fragNorm[cs])) ||
-            commonPrefixLength(entry.norm, cJoined) > origPrefix;
-          const eImproved =
-            ce === entry.e ||
-            (fragNorm[ce].length > 0 && entry.norm.endsWith(fragNorm[ce])) ||
-            commonSuffixLength(entry.norm, cJoined) > origSuffix;
-          if (!sImproved || !eImproved) continue;
-          const score = scoreRange(cs, ce, entry.norm, entry.s, entry.e);
-          if (!origValid) {
-            const cLenDiff = Math.abs(cJoined.length - entry.norm.length);
-            const lengthPlausible =
-              (cJoined.length >= entry.norm.length * 0.65 &&
-                cJoined.length <= entry.norm.length * 1.55) ||
-              cLenDiff <= origLenDiff + 2;
-            if (!lengthPlausible || score < origScore - 20) continue;
-          }
-          if (score > bestScore) {
-            bestScore = score;
-            bestS = cs;
-            bestE = ce;
-          }
-        }
-      }
-
-      snapped.push({ s: bestS, e: bestE, text: entry.text, norm: entry.norm });
-    }
-
-    for (let i = 0; i < snapped.length; i++) {
-      const cur = snapped[i];
-      if (i > 0) {
-        const prev = snapped[i - 1];
-        const sameSingleFrag = cur.s === cur.e && prev.s === prev.e && cur.s === prev.s;
-        if (!sameSingleFrag && cur.s <= prev.e) {
-          throw responseFormatError("AI segmentation cue indices overlap or are out of order.", rawText);
-        }
-      }
-      if (hasInternalPause(cur.s, cur.e)) {
-        throw responseFormatError("AI segmentation cue spans a silence gap.", rawText);
-      }
-    }
-
-    const mapped = [];
-    for (let i = 0; i < snapped.length; ) {
-      let runEnd = i + 1;
-      if (snapped[i].s === snapped[i].e) {
-        while (
-          runEnd < snapped.length &&
-          snapped[runEnd].s === snapped[i].s &&
-          snapped[runEnd].e === snapped[i].e
-        ) {
-          runEnd += 1;
-        }
-      }
-      const runLen = runEnd - i;
-      if (runLen === 1) {
-        const cur = snapped[i];
-        const start = windowFragments[cur.s].start;
-        const end = windowFragments[cur.e].end;
-        const sourceDur = windowFragments[cur.s].end - windowFragments[cur.s].start;
-        const minDur = cur.s === cur.e && sourceDur <= 1 ? 1 : 2;
-        if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < minDur) {
-          throw responseFormatError("AI segmentation cue has invalid duration.", rawText);
-        }
-        mapped.push(
-          withCueFlag(
-            { start, end, text: cur.text },
-            "speakerChange",
-            Boolean(windowFragments[cur.s].speakerChange),
-          ),
-        );
-      } else {
-        const frag = windowFragments[snapped[i].s];
-        const spanStart = frag.start;
-        const spanEnd = frag.end;
-        const totalMs = spanEnd - spanStart;
-        if (!Number.isFinite(totalMs) || totalMs < runLen) {
-          throw responseFormatError("AI segmentation sub-split fragment is too short.", rawText);
-        }
-        const run = snapped.slice(i, runEnd);
-        const allowMin200 = totalMs >= runLen * 200;
-        const durs = new Array(runLen).fill(0);
-        if (allowMin200) {
-          const weights = run.map((c) => Math.max(1, c.norm.length));
-          const pinned = new Array(runLen).fill(false);
-          let remainingMs = totalMs;
-          let remainingWeight = weights.reduce((sum, w) => sum + w, 0);
-          let changed = true;
-          while (changed) {
-            changed = false;
-            for (let j = 0; j < runLen; j++) {
-              if (pinned[j]) continue;
-              const share = (remainingMs * weights[j]) / Math.max(1, remainingWeight);
-              if (share < 200) {
-                pinned[j] = true;
-                durs[j] = 200;
-                remainingMs -= 200;
-                remainingWeight -= weights[j];
-                changed = true;
-              }
-            }
-          }
-          for (let j = 0; j < runLen; j++) {
-            if (!pinned[j]) {
-              durs[j] = (remainingMs * weights[j]) / Math.max(1, remainingWeight);
-            }
-          }
+    const cues = [];
+    for (const spec of cachedSpecs) {
+      const start = Number(spec?.s);
+      const end = Number(spec?.e);
+      const tr = typeof spec?.tr === "string" ? spec.tr.trim() : "";
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || !tr) return [];
+      const pieces = [];
+      let speakerChange = false;
+      for (const frag of windowFragments) {
+        if (frag.end <= start) continue;
+        if (frag.start >= end) break;
+        const text = String(frag.text || "");
+        if (!text) continue;
+        if (frag.start >= start && frag.end <= end) {
+          if (!pieces.length && frag.speakerChange) speakerChange = true;
+          pieces.push({ text });
         } else {
-          durs.fill(totalMs / runLen);
-        }
-        const minPart = allowMin200 ? 200 : 1;
-        let cursor = spanStart;
-        for (let j = 0; j < runLen; j++) {
-          const isLast = j === runLen - 1;
-          const maxAllowed = spanEnd - cursor - (runLen - 1 - j) * minPart;
-          const partDur = isLast
-            ? spanEnd - cursor
-            : Math.max(minPart, Math.min(maxAllowed, Math.round(durs[j])));
-          const partStart = cursor;
-          const partEnd = isLast ? spanEnd : cursor + partDur;
-          cursor = partEnd;
-          if (partEnd <= partStart) {
-            throw responseFormatError("AI segmentation sub-split produced empty timing.", rawText);
+          const fragDur = Math.max(1, frag.end - frag.start);
+          const chars = Array.from(text);
+          const from = Math.max(0, Math.min(chars.length, Math.round((chars.length * Math.max(0, start - frag.start)) / fragDur)));
+          const to = Math.max(from, Math.min(chars.length, Math.round((chars.length * Math.min(fragDur, end - frag.start)) / fragDur)));
+          const sliced = chars.slice(from, to).join("").trim();
+          if (sliced) {
+            if (!pieces.length && from === 0 && frag.speakerChange) speakerChange = true;
+            pieces.push({ text: sliced });
           }
-          mapped.push(
-            withCueFlag(
-              { start: partStart, end: partEnd, text: run[j].text },
-              "speakerChange",
-              j === 0 && Boolean(frag.speakerChange),
-            ),
-          );
         }
       }
-      i = runEnd;
+      const reconstructed = joinCaptionText(pieces).trim();
+      if (!reconstructed) return [];
+      cues.push(
+        withCueFlag(
+          { start, end, text: reconstructed, translation: tr, done: true, failed: false },
+          "speakerChange",
+          speakerChange,
+        ),
+      );
     }
+    return cues;
+  }
 
-    const winStart = windowFragments[0].start;
-    const winEnd = windowFragments.at(-1).end;
-    for (let i = 0; i < mapped.length; i++) {
-      const cur = mapped[i];
-      if (cur.start < winStart || cur.end > winEnd || cur.end <= cur.start) {
-        throw responseFormatError("AI segmentation timestamp is outside the window bounds.", rawText);
-      }
-      if (i > 0 && cur.start < mapped[i - 1].end) {
-        throw responseFormatError("AI segmentation cues overlap in time.", rawText);
-      }
-    }
-
-    const covered = new Set();
-    for (const cur of snapped) {
-      for (let k = cur.s; k <= cur.e; k++) covered.add(k);
-    }
-    if (covered.size / N < 0.85) {
-      throw responseFormatError("AI segmentation omitted too many source fragments.", rawText);
-    }
-
-    const sourceNorm = comparableText(windowFragments.map((f) => f.text).join(""));
-    const segNorm = comparableText(mapped.map((c) => c.text).join(""));
-    if (
-      sourceNorm.length >= 12 &&
-      (segNorm.length < sourceNorm.length * 0.65 || segNorm.length > sourceNorm.length * 1.55)
-    ) {
-      throw responseFormatError("Segmented cues diverged significantly from source length.", rawText);
-    }
-
-    if (hasTimingCoverageGap(windowFragments, mapped, 2000)) {
-      throw responseFormatError("AI segmentation left an uncovered timing gap.", rawText);
-    }
-
-    const processed = postProcessAiCues(mapped, language);
-    if (!processed.length) {
-      throw responseFormatError("AI segmentation produced no valid cues.", rawText);
-    }
-    return processed;
+  function subtitleThinkingLevelFor(settings) {
+    const configured =
+      typeof thinkingLevelFor === "function"
+        ? thinkingLevelFor(settings)
+        : settings?.thinkingLevel || "low";
+    return configured === "minimal" ? "minimal" : "low";
   }
 
   function segmentationCacheKey(windowFragments, language, settings) {
     return hashString64(
       [
-        "youtube-seg-v8",
+        "youtube-seg-v9",
         settings.apiFormat || "chat-completions",
         settings.baseURL,
         settings.model,
-        "minimal",
+        subtitleThinkingLevelFor(settings),
         language || "",
         formatFragmentsForAi(windowFragments),
       ].join("\u0000"),
     );
   }
 
-  function requestAiSegmentation(windowFragments, language, settings, options = {}) {
+  function windowTranslationCacheKey(windowFragments, language, settings) {
+    return hashString64(
+      [
+        "youtube-win-seg-tr-v1",
+        settings.apiFormat || "chat-completions",
+        settings.baseURL,
+        settings.model,
+        settings.targetLanguage || "",
+        subtitleThinkingLevelFor(settings),
+        language || "",
+        formatFragmentsForAi(windowFragments),
+      ].join("\u0000"),
+    );
+  }
+
+  function requestAiSegmentAndTranslate(windowFragments, language, settings, options = {}) {
+    const targetLanguage = settings?.targetLanguage || "zh-TW";
+    const thinkingLevel = subtitleThinkingLevelFor(settings);
     const systemPrompt = [
-      "You are a subtitle segmentation expert. Group indexed subtitle fragments into natural, readable sentence-based JSON cues.",
+      `You are a subtitle segmentation and ${targetLanguage} translation expert.`,
+      `Split the raw speech transcript in TRANSCRIPT into natural, complete, readable subtitle cues in the ORIGINAL language ("src"), and translate each cue into idiomatic spoken ${targetLanguage} ("tr"; zh-TW means idiomatic Taiwan Traditional Chinese).`,
       "",
       "## Input",
-      "Numbered fragment lines (`i: text`, with optional `[SPK]` marking a speaker change) and `[PAUSE Xms]` markers showing silence gaps longer than 1000 ms between fragments.",
-      "Optional `BEFORE` and `AFTER` blocks are read-only context for continuity — NEVER include their text in output cues.",
+      "- `TRANSCRIPT` contains spoken text from one playback window, with `[PAUSE Xms]` marking long pauses (>1500ms) and `[SPK]` marking speaker changes.",
+      "- Optional `BEFORE` and `AFTER` blocks are read-only context for continuity — NEVER include or translate them in output cues.",
       "",
-      "## Output",
-      'Return ONLY JSON matching: {"cues":[{"s":0,"e":2,"t":"Hello world."}]} (no explanations).',
-      "- s: integer index of the FIRST fragment in the cue (0 <= s <= e < N)",
-      "- e: integer index of the LAST fragment in the cue",
-      "- t: cue text in the ORIGINAL language with natural punctuation and capitalization",
-      "",
-      "## Rules (strict priority — earlier rules always win)",
-      `1. **Length limit**: At most ${MAX_CUE_WORDS} words per cue (or ${MAX_CUE_CHARS_CJK} characters for Chinese, Japanese, Korean, and unspaced scripts). This beats every rule below:`,
-      "   - Never merge fragments past this limit, even if that leaves a clause incomplete.",
-      "   - Split long sentences at the most natural clause boundary (comma, conjunction, pause) so halves stay balanced.",
-      "   - If a single input fragment already exceeds the limit on its own, either keep it unchanged as `[i, i]` OR split it into balanced cues sharing the same index `[i, i]` (timing splits proportionally by text length). Never attach other fragments to it except for the brief-cue exception below.",
-      `   - **Hard boundaries (` + "`[PAUSE ...]` and `[SPK]`" + `)**: NEVER put fragments separated by a ` + "`[PAUSE]`" + ` (> ${PAUSE_TIMEOUT_MS} ms silence) or a ` + "`[SPK]`" + ` speaker change in the same cue. This beats every other rule, including the brief-cue exception and repeated lines — a line repeated after a pause is a second cue, never collapse it into the first.`,
-      `   - **Brief-cue exception**: A cue lasting less than ${MIN_STANDALONE_CUE_MS} ms (e.g. an isolated short word or number next to a neighbor) must NOT stand alone — merge it into the neighboring cue it belongs to grammatically as long as no ` + "`[PAUSE]`" + ` or ` + "`[SPK]`" + ` sits between them, even if that slightly exceeds the limit or joins an over-long fragment. When either side works, pick the side that stays within the limit and avoids crossing terminal punctuation.`,
-      "2. **Complete thoughts**: Within the length limit, each cue should be a complete, standalone sentence expressing a full thought. Merge an incomplete clause with the clause it depends on when it fits the limit. Signs of an incomplete clause:",
-      "   - Sets up a condition, time, or reason without stating the result/consequence",
-      "   - Ends with a conjunction or leaves an expectation unfulfilled",
-      "   - Would sound unfinished if spoken alone",
-      '   Example: "When Moses left Egypt" is INCOMPLETE — it sets up a time without saying what happened, so merge it with what follows if the result fits the limit.',
-      "3. **Exact index alignment & full coverage**: Cover EVERY fragment index from 0 to N-1 in order with no omissions and no overlap (except identical `[i, i]` when sub-splitting a single over-long fragment). Never include `BEFORE` or `AFTER` text.",
-      "4. **Original language, punctuation & capitalization**: Add natural punctuation (. ? ! ,) and capitalization in the ORIGINAL language. Do NOT translate, paraphrase, or omit spoken words.",
-      "",
-      "## Critical Example 1: English — Exact Index Alignment",
-      "Input:",
-      "FRAGMENTS (cover indices 0 to 9 in order):",
-      "0: Moses",
-      "1: had",
-      "2: died",
-      "3: I",
-      "4: thought",
-      "5: the",
-      "6: story",
-      "7: was",
-      "8: about",
-      "9: him",
-      "",
-      "WRONG (index boundary shifted — cue 0 grabs index 3):",
-      '{"cues":[{"s":0,"e":3,"t":"Moses had died."},{"s":3,"e":9,"t":"I thought the story was about him."}]}',
-      "",
-      "CORRECT (each cue uses its own first index s and last index e):",
-      '{"cues":[{"s":0,"e":2,"t":"Moses had died."},{"s":3,"e":9,"t":"I thought the story was about him."}]}',
-      "",
-      "## Critical Example 2: Japanese CJK — Length Beats Completeness, Brief Cues Still Join",
-      "Input (limit 30 characters; fragments 0 and 2 already exceed 30 chars, fragment 1 lasts 200 ms after a pause):",
-      "FRAGMENTS (cover indices 0 to 2 in order):",
-      "0: 前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル",
-      "[PAUSE 21681ms]",
-      "1: 2",
-      "2: やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。",
-      "",
-      "WRONG (merged across [PAUSE] and over the limit — 67 characters):",
-      '{"cues":[{"s":0,"e":2,"t":"前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル2やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。"}]}',
-      "",
-      'WRONG (brief 200 ms fragment "2" left alone as a flash cue):',
-      '{"cues":[{"s":0,"e":0,"t":"前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル"},{"s":1,"e":1,"t":"2"},{"s":2,"e":2,"t":"やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。"}]}',
-      "",
-      'CORRECT (fragment 0 stays before [PAUSE]; brief "2" joins fragment 2):',
-      '{"cues":[{"s":0,"e":0,"t":"前回の発行よりなんなら余裕悪くね?どう?今回ちょっとイン価がレベル"},{"s":1,"e":2,"t":"2やからね。もしかしたらその価ダメージがめちゃめちゃ強いかもしらん。"}]}',
-      "",
-      "## Final check before you answer",
-      `- No cue exceeds ${MAX_CUE_WORDS} words or ${MAX_CUE_CHARS_CJK} characters, except an already over-long single fragment or a cue absorbing a brief <${MIN_STANDALONE_CUE_MS} ms fragment.`,
-      `- No brief <${MIN_STANDALONE_CUE_MS} ms fragment stands alone unless isolated by [PAUSE] or [SPK] on both sides.`,
-      "- No cue crosses a [PAUSE] or [SPK] boundary.",
-      "- Every index 0..N-1 is covered in order (s = first fragment index, e = last fragment index), and BEFORE/AFTER context is excluded.",
+      "## Rules",
+      `1. **Clean sentence & clause boundaries**: Put one complete sentence per cue whenever it fits within ${MAX_CUE_WORDS} words (or ${MAX_CUE_CHARS_CJK} characters for Chinese, Japanese, Korean, and unspaced scripts).`,
+      "   - NEVER mix the end of one sentence with the start of the next sentence in the same cue (e.g. NEVER output `...brain. At first, I just`).",
+      "   - NEVER break mid-phrase or leave a dangling modifier, determiner, preposition, or verb prefix at the end of a cue (e.g. NEVER end on `I just`, `into these`, or `of dopamine`).",
+      "   - When a single sentence exceeds the length limit, split it at a natural clause boundary (comma, conjunction, prepositional phrase) so halves stay balanced and grammatically coherent.",
+      "2. **Pauses and speakers**: ALWAYS start a new cue at `[SPK]`. Use `[PAUSE ...]` as a boundary between separate sentences, but if a speaker paused mid-phrase, keep the incomplete phrase together with its continuation so the sentence stays intact.",
+      "3. **Faithful `src` in original language**: Cover ALL spoken words in `TRANSCRIPT` in exact original order — only add natural punctuation and capitalization in the original language. Never omit, reorder, paraphrase, or translate `src`.",
+      `4. **Natural 1-to-1 ` + "`tr`" + `**: Translate each cue's own ` + "`src`" + ` into natural, concise spoken ${targetLanguage} matching that cue's timing and tone. Preserve names, numbers, negation, and humor. Never pull words from neighboring cues or leave foreign prose untranslated.`,
+      '5. **Output ONLY JSON**: `{"cues":[{"src":"...","tr":"..."}]}` with no extra text.',
+    ].join("\n");
+    const payload = formatFragmentsForAi(
+      windowFragments,
+      options?.contextBefore,
+      options?.contextAfter,
+    );
+    const userContent = `Segment and translate these subtitles:\n\n${payload}`;
+    return sendProviderRequest(settings, {
+      expectedFormat: '{"cues":[{"src":"Hello world.","tr":"你好世界。"}]}',
+      schemaName: "youtube_segment_and_translate",
+      allowGenericSchemaFallback: true,
+      retryInvalidOutput: true,
+      thinkingLevelOverride: thinkingLevel,
+      systemPrompt,
+      userContent,
+      geminiParts: [{ text: userContent }],
+      parseResponse: (content) =>
+        reconcileSegmentedCues(content, windowFragments, language, { requireTranslation: true }),
+      schema: {
+        type: "object",
+        properties: {
+          cues: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                src: { type: "string" },
+                tr: { type: "string" },
+              },
+              required: ["src", "tr"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["cues"],
+        additionalProperties: false,
+      },
+    });
+  }
+
+  function requestAiSegmentation(windowFragments, language, settings, options = {}) {
+    const thinkingLevel = subtitleThinkingLevelFor(settings);
+    const systemPrompt = [
+      "You are a subtitle segmentation expert. Split the spoken transcript in TRANSCRIPT into natural, complete subtitle cues in the ORIGINAL language.",
+      `- Keep each cue at most ${MAX_CUE_WORDS} words (or ${MAX_CUE_CHARS_CJK} characters for Chinese, Japanese, Korean, and unspaced scripts). Split long sentences at natural clause boundaries.`,
+      "- NEVER merge across `[PAUSE ...]` or `[SPK]` markers.",
+      "- Cover ALL spoken words in `TRANSCRIPT` in exact original order, only adding natural punctuation and capitalization. Never include `BEFORE` or `AFTER` context.",
+      '- Return ONLY JSON: {"cues":["Hello world.","Next sentence."]}.',
     ].join("\n");
     const payload = formatFragmentsForAi(
       windowFragments,
@@ -1256,11 +1471,11 @@
     );
     const userContent = `Re-segment these subtitles:\n\n${payload}`;
     return sendProviderRequest(settings, {
-      expectedFormat: '{"cues":[{"s":0,"e":2,"t":"Hello world."}]}',
+      expectedFormat: '{"cues":["Hello world."]}',
       schemaName: "youtube_segmentation_cues",
       allowGenericSchemaFallback: true,
       retryInvalidOutput: true,
-      thinkingLevelOverride: "minimal",
+      thinkingLevelOverride: thinkingLevel,
       systemPrompt,
       userContent,
       geminiParts: [{ text: userContent }],
@@ -1270,16 +1485,7 @@
         properties: {
           cues: {
             type: "array",
-            items: {
-              type: "object",
-              properties: {
-                s: { type: "integer" },
-                e: { type: "integer" },
-                t: { type: "string" },
-              },
-              required: ["s", "e", "t"],
-              additionalProperties: false,
-            },
+            items: { type: "string" },
           },
         },
         required: ["cues"],
